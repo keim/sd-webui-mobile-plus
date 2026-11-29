@@ -1266,30 +1266,48 @@ def _act_create_edited_job(args):
             src_bytes = f.read()
         from PIL import Image, ImageEnhance
         img = Image.open(io.BytesIO(src_bytes)).convert("RGB")
-        if brightness != 0:
-            img = ImageEnhance.Brightness(img).enhance(1 + brightness / 100)
-        if contrast != 0:
-            img = ImageEnhance.Contrast(img).enhance(1 + contrast / 100)
-        if saturation != 0:
-            img = ImageEnhance.Color(img).enhance(1 + saturation / 100)
-        if temperature != 0:
-            k = temperature / 100
-            gains = (1 + 0.25 * k, 1 + 0.05 * k, 1 - 0.25 * k)
-            img = Image.merge("RGB", tuple(
-                ch.point([max(0, min(255, round(i * g))) for i in range(256)])
-                for ch, g in zip(img.split(), gains)
-            ))
         drawing_b64 = args.get("drawing")
         drew = False
-        if isinstance(drawing_b64, str) and drawing_b64:
+        if args.get("drawingFull") and isinstance(drawing_b64, str) \
+                and drawing_b64:
+            # The drawing is the complete flattened image (the
+            # source image itself is one of the layers): take it
+            # as the result as-is — no tone (suspended) and no
+            # compositing over the source. Transparency survives
+            # into the saved PNG; a fully opaque result is stored
+            # as RGB like before.
             layer = Image.open(
                 io.BytesIO(base64.b64decode(drawing_b64))).convert("RGBA")
             if layer.size != img.size:
                 layer = layer.resize(img.size)
-            base_rgba = img.convert("RGBA")
-            base_rgba.alpha_composite(layer)
-            img = base_rgba.convert("RGB")
+            if layer.getchannel("A").getextrema()[0] == 255:
+                img = layer.convert("RGB")
+            else:
+                img = layer
             drew = True
+        else:
+            if brightness != 0:
+                img = ImageEnhance.Brightness(img).enhance(1 + brightness / 100)
+            if contrast != 0:
+                img = ImageEnhance.Contrast(img).enhance(1 + contrast / 100)
+            if saturation != 0:
+                img = ImageEnhance.Color(img).enhance(1 + saturation / 100)
+            if temperature != 0:
+                k = temperature / 100
+                gains = (1 + 0.25 * k, 1 + 0.05 * k, 1 - 0.25 * k)
+                img = Image.merge("RGB", tuple(
+                    ch.point([max(0, min(255, round(i * g))) for i in range(256)])
+                    for ch, g in zip(img.split(), gains)
+                ))
+            if isinstance(drawing_b64, str) and drawing_b64:
+                layer = Image.open(
+                    io.BytesIO(base64.b64decode(drawing_b64))).convert("RGBA")
+                if layer.size != img.size:
+                    layer = layer.resize(img.size)
+                base_rgba = img.convert("RGBA")
+                base_rgba.alpha_composite(layer)
+                img = base_rgba.convert("RGB")
+                drew = True
         out = io.BytesIO()
         img.save(out, "PNG")
         png_bytes = out.getvalue()
@@ -1349,6 +1367,7 @@ def _act_create_edited_job(args):
         "contrast": contrast,
         "temperature": temperature,
         "drawing": drew,
+        "drawingFull": bool(args.get("drawingFull")),
     }
     _update_job(
         job_id,
