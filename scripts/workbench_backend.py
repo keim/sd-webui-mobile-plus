@@ -166,6 +166,12 @@ def _init_db():
             conn.execute(
                 "ALTER TABLE upload_images ADD COLUMN prompt TEXT")
             conn.commit()
+        if "width" not in upload_cols:
+            conn.execute(
+                "ALTER TABLE upload_images ADD COLUMN width INTEGER")
+            conn.execute(
+                "ALTER TABLE upload_images ADD COLUMN height INTEGER")
+            conn.commit()
     finally:
         conn.close()
 
@@ -209,19 +215,44 @@ def _delete_file(key):
             pass
 
 
-def _make_display_jpeg(image_bytes):
+def _make_display_jpeg(image_bytes, max_px=1280, quality=82):
     """Display JPEG (max 1280px, quality 82) from PNG/JPEG bytes."""
     try:
         from PIL import Image
 
         img = Image.open(io.BytesIO(image_bytes))
         img = img.convert("RGB")
-        img.thumbnail((1280, 1280))
+        img.thumbnail((max_px, max_px))
         out = io.BytesIO()
-        img.save(out, "JPEG", quality=82)
+        img.save(out, "JPEG", quality=quality)
         return out.getvalue()
     except Exception:  # noqa: BLE001 - display copy is best-effort
         return None
+
+
+def _thumb_key_for(image_key):
+    """Thumbnail file key for an image key (stem + .thumb.jpg)."""
+    return image_key.rsplit(".", 1)[0] + ".thumb.jpg"
+
+
+def _write_thumb(image_key, image_bytes):
+    """Write the 128px thumbnail next to an image file (best-effort)."""
+    thumb = _make_display_jpeg(image_bytes, max_px=128, quality=80)
+    if thumb:
+        _write_file(_thumb_key_for(image_key), thumb)
+
+
+def _thumb_url(image_key):
+    """Thumbnail URL when the thumbnail file exists, else None
+    (older images predate thumbnails; clients fall back to the
+    display image)."""
+    if not image_key:
+        return None
+    key = _thumb_key_for(image_key)
+    path = _file_path(key)
+    if path and os.path.isfile(path):
+        return _file_url(key)
+    return None
 
 
 # --- Word dictionary learning (port of learnPromptWords) ------------
@@ -323,6 +354,11 @@ def _job_view(row):
     host_path = row["host_path"]
     can_send = bool(
         completed and host_path and os.path.isfile(host_path))
+    byte_size = None
+    if completed and row["image_key"]:
+        img_path = _file_path(row["image_key"])
+        if img_path and os.path.isfile(img_path):
+            byte_size = os.path.getsize(img_path)
     return {
         "id": row["id"],
         "kind": row["kind"],
@@ -342,11 +378,13 @@ def _job_view(row):
         "scheduler": row["scheduler"],
         "mode": row["mode"],
         "denoisingStrength": row["denoising_strength"],
+        "resizeMode": row["resize_mode"],
         "canSendToEditor": can_send,
         "resultSeed": row["result_seed"],
+        "byteSize": byte_size,
         "imageUrl": _file_url(row["image_key"]) if completed else None,
         "displayUrl": _file_url(row["display_key"]) if completed else None,
-        "usedParams": row["used_params"],
+        "thumbUrl": _thumb_url(row["image_key"]) if completed else None,
         "loraHashes": row["lora_hashes"],
         "error": row["error"],
         "createdAt": row["created_at"],
@@ -534,6 +572,7 @@ def _run_generation(job_id, payload):
         if display:
             display_key = f"jobs/{job_id}.display.jpg"
             _write_file(display_key, display)
+        _write_thumb(image_key, png_bytes)
 
         result_seed = None
         lora_hashes = None
@@ -583,20 +622,10 @@ def _run_generation(job_id, payload):
             stats_recorded=1,
             error=None,
         )
-        # A finished generation becomes the Editor's image: point
-        # the editor slot at this job (the client only refreshes
-        # the slot when the newest job completes; it never points
-        # the slot at the job itself). Best-effort: a failure here
-        # must never fail the completion. The slot pointing at an
-        # upload is simply replaced — library uploads are records
-        # of their own and are never deleted by this.
-        try:
-            current = _load_editor_source()
-            if not (current and current["kind"] == "job"
-                    and current["job_id"] == job_id):
-                _set_editor_source("job", job_id=job_id)
-        except Exception:  # noqa: BLE001 - completion already recorded
-            pass
+        # The Editor's current image is client-managed (2026-12-01
+        # rework): the server does not point any slot at the
+        # finished job; the client selects it locally when its
+        # completion watcher fires.
     except Exception as e:  # noqa: BLE001 - recorded on the job row
         _update_job(job_id, status="failed", error=str(e)[:800])
     finally:
@@ -613,53 +642,6 @@ def _start_generation(job_id, payload):
     with _THREADS_LOCK:
         _THREADS[job_id] = thread
     thread.start()
-
-
-# --- Editor source helpers ---------------------------------------------
-
-def _load_editor_source(table="editor_source"):
-    conn = _db()
-    try:
-        row = conn.execute(
-            f"SELECT * FROM {table} WHERE id = 1").fetchone()
-        return dict(row) if row else None
-    finally:
-        conn.close()
-
-
-def _set_editor_source(kind, job_id=None, upload_id=None,
-                       table="editor_source"):
-    with _DB_LOCK:
-        conn = _db()
-        try:
-            conn.execute(
-                f"INSERT INTO {table} (id, kind, job_id, upload_id) "
-                "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
-                "kind = excluded.kind, job_id = excluded.job_id, "
-                "upload_id = excluded.upload_id",
-                (kind, job_id, upload_id),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-
-def _clear_editor_source(table="editor_source"):
-    with _DB_LOCK:
-        conn = _db()
-        try:
-            conn.execute(f"DELETE FROM {table} WHERE id = 1")
-            conn.commit()
-        finally:
-            conn.close()
-
-
-def _none_source_view():
-    return {
-        "kind": "none", "jobId": None, "uploadId": None,
-        "resultSeed": None, "displayUrl": None, "imageUrl": None,
-        "mimeType": None, "byteSize": None, "fileName": None,
-    }
 
 
 def _get_upload(upload_id):
@@ -748,58 +730,33 @@ def _extract_png_prompt(data):
 
 
 def _upload_view(row):
+    width, height = row["width"], row["height"]
+    if width is None or height is None:
+        # Legacy rows predate the dimension columns: read the size
+        # from the image file itself.
+        try:
+            from PIL import Image
+
+            path = _file_path(row["image_key"])
+            if path and os.path.isfile(path):
+                with Image.open(path) as img:
+                    width, height = img.size
+        except Exception:  # noqa: BLE001 - dimensions are best-effort
+            width, height = None, None
     return {
         "id": row["id"],
         "fileName": row["file_name"],
         "storedName": row["stored_name"],
         "mimeType": row["mime_type"],
         "byteSize": row["byte_size"],
+        "width": width,
+        "height": height,
         "imageUrl": _file_url(row["image_key"]),
         "displayUrl": _file_url(row["display_key"] or row["image_key"]),
+        "thumbUrl": _thumb_url(row["image_key"]),
         "prompt": row["prompt"],
         "createdAt": row["created_at"],
     }
-
-
-def _editor_source_view(table="editor_source"):
-    src = _load_editor_source(table)
-    if not src:
-        return _none_source_view()
-    if src["kind"] == "job" and src["job_id"] is not None:
-        job = _get_job(src["job_id"])
-        if (job and job["status"] == "completed" and job["image_key"]
-                and _read_file(job["image_key"]) is not None):
-            return {
-                "kind": "job",
-                "jobId": job["id"],
-                "uploadId": None,
-                "resultSeed": job["result_seed"],
-                "displayUrl": _file_url(
-                    job["display_key"] or job["image_key"]),
-                "imageUrl": _file_url(job["image_key"]),
-                "mimeType": "image/png",
-                "byteSize": os.path.getsize(
-                    _file_path(job["image_key"])),
-                "fileName": None,
-            }
-        return _none_source_view()
-    if src["kind"] == "upload" and src["upload_id"] is not None:
-        upload = _get_upload(src["upload_id"])
-        if upload:
-            return {
-                "kind": "upload",
-                "jobId": None,
-                "uploadId": upload["id"],
-                "resultSeed": None,
-                "displayUrl": _file_url(
-                    upload["display_key"] or upload["image_key"]),
-                "imageUrl": _file_url(upload["image_key"]),
-                "mimeType": upload["mime_type"],
-                "byteSize": upload["byte_size"],
-                "fileName": upload["file_name"],
-            }
-        return _none_source_view()
-    return _none_source_view()
 
 
 def _store_save_index(value):
@@ -957,21 +914,24 @@ def _act_save_prompt(args):
 
 
 def _act_list_jobs(args):
+    # The client manages the full image list locally (2026-12-01
+    # client-managed selection rework): all jobs, no limit.
     _sweep_timeouts()
-    limit = args.get("limit") or 50
-    limit = max(1, min(100, int(limit)))
     conn = _db()
     try:
         rows = conn.execute(
-            "SELECT * FROM jobs ORDER BY id DESC LIMIT ?",
-            (limit,)).fetchall()
+            "SELECT * FROM jobs ORDER BY id DESC").fetchall()
         return {"jobs": [_job_view(dict(r)) for r in rows]}
     finally:
         conn.close()
 
 
-def _act_get_editor_source(args):
-    return {"source": _editor_source_view()}
+def _act_get_job_used_params(args):
+    """usedParams lives outside the list payload (it duplicates the
+    job's parameter columns); the history detail fetches it on
+    demand for one job."""
+    job = _get_job(int(args["jobId"]))
+    return {"usedParams": job["used_params"] if job else None}
 
 
 def _decode_base64_image(value):
@@ -987,8 +947,7 @@ def _decode_base64_image(value):
 
 def _act_upload_editor_image(args):
     def fail(error):
-        return {"ok": False, "error": error,
-                "source": _editor_source_view("source_image")}
+        return {"ok": False, "error": error, "upload": None}
 
     data = _decode_base64_image(args.get("dataBase64"))
     if data is None:
@@ -1002,83 +961,86 @@ def _act_upload_editor_image(args):
     else:
         return fail("画像の形式が PNG でも JPEG でもありません。")
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    rand = f"{int(time.time() * 1000) % 10000:04d}"
-    stored_name = f"upload-{stamp}-{rand}.{ext}"
-    image_key = f"uploads/{stored_name}"
-    host_path = _write_file(image_key, data)
-
-    display_key = None
-    client_display = _decode_base64_image(args.get("displayDataBase64"))
-    if client_display and client_display.startswith(JPEG_SIG):
-        display_key = f"uploads/{stored_name.rsplit('.', 1)[0]}.display.jpg"
-        _write_file(display_key, client_display)
-    else:
-        display = _make_display_jpeg(data)
-        if display:
-            display_key = (
-                f"uploads/{stored_name.rsplit('.', 1)[0]}.display.jpg")
-            _write_file(display_key, display)
-
     # A PNG's embedded positive prompt (WebUI infotext) is taken
     # into the record so the upload list can show it.
     prompt = _extract_png_prompt(data) if ext == "png" else None
 
+    width = height = None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            width, height = img.size
+    except Exception:  # noqa: BLE001 - dimensions are best-effort
+        pass
+
+    # File names are unified on the record id (2026-12-01 rework):
+    # the row is inserted first so its id can name the files —
+    # uploads/<id>.<ext>, uploads/<id>.display.jpg,
+    # uploads/<id>.thumb.jpg. (Pre-rework uploads keep their
+    # timestamp names; their keys live in the record.)
     with _DB_LOCK:
         conn = _db()
         try:
             cur = conn.execute(
                 "INSERT INTO upload_images (file_name, stored_name, "
                 "mime_type, byte_size, host_path, image_key, display_key, "
-                "prompt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (args.get("fileName") or "", stored_name, mime,
-                 len(data), host_path, image_key, display_key, prompt,
-                 _now_iso()),
+                "prompt, width, height, created_at) VALUES "
+                "(?, '', ?, ?, '', '', NULL, ?, ?, ?, ?)",
+                (args.get("fileName") or "", mime, len(data), prompt,
+                 width, height, _now_iso()),
             )
             upload_id = cur.lastrowid
+            stored_name = f"{upload_id}.{ext}"
+            image_key = f"uploads/{stored_name}"
+            host_path = _write_file(image_key, data)
+            display_key = None
+            client_display = _decode_base64_image(
+                args.get("displayDataBase64"))
+            if client_display and client_display.startswith(JPEG_SIG):
+                display_key = f"uploads/{upload_id}.display.jpg"
+                _write_file(display_key, client_display)
+            else:
+                display = _make_display_jpeg(data)
+                if display:
+                    display_key = f"uploads/{upload_id}.display.jpg"
+                    _write_file(display_key, display)
+            _write_thumb(image_key, data)
+            conn.execute(
+                "UPDATE upload_images SET stored_name = ?, "
+                "host_path = ?, image_key = ?, display_key = ? "
+                "WHERE id = ?",
+                (stored_name, host_path, image_key, display_key,
+                 upload_id),
+            )
             conn.commit()
+            row = conn.execute(
+                "SELECT * FROM upload_images WHERE id = ?",
+                (upload_id,)).fetchone()
         finally:
             conn.close()
-    _set_editor_source("upload", upload_id=upload_id,
-                       table="source_image")
     return {"ok": True, "error": None,
-            "source": _editor_source_view("source_image")}
+            "upload": _upload_view(dict(row))}
 
 
 def _act_list_upload_images(args):
-    limit = args.get("limit") or 100
-    limit = max(1, min(200, int(limit)))
+    # Full list, like listJobs (client-managed image info).
     conn = _db()
     try:
         rows = conn.execute(
-            "SELECT * FROM upload_images ORDER BY id DESC LIMIT ?",
-            (limit,)).fetchall()
+            "SELECT * FROM upload_images ORDER BY id DESC").fetchall()
         return {"uploads": [_upload_view(dict(r)) for r in rows]}
     finally:
         conn.close()
-
-
-def _act_set_editor_source_from_upload(args):
-    upload = _get_upload(int(args["uploadId"]))
-    if not upload:
-        return {"ok": False, "error": "アップロード画像が見つかりませんでした。",
-                "source": _editor_source_view()}
-    _set_editor_source("upload", upload_id=upload["id"])
-    return {"ok": True, "error": None, "source": _editor_source_view()}
 
 
 def _act_delete_upload_image(args):
     upload = _get_upload(int(args["uploadId"]))
     if not upload:
         return {"ok": True, "deleted": 0}
-    src = _load_editor_source()
-    if (src and src["kind"] == "upload"
-            and src["upload_id"] == upload["id"]):
-        _clear_editor_source()
-    img_src = _load_editor_source("source_image")
-    if (img_src and img_src["kind"] == "upload"
-            and img_src["upload_id"] == upload["id"]):
-        _clear_editor_source("source_image")
+    # The client's selections are client-managed: if the deleted
+    # upload was being displayed or used as the inpaint source,
+    # the client drops its own selection when it reconciles.
     with _DB_LOCK:
         conn = _db()
         try:
@@ -1089,6 +1051,7 @@ def _act_delete_upload_image(args):
             conn.close()
     _delete_file(upload["image_key"])
     _delete_file(upload["display_key"])
+    _delete_file(_thumb_key_for(upload["image_key"]))
     return {"ok": True, "deleted": 1}
 
 
@@ -1118,43 +1081,6 @@ def _act_save_upload_image(args):
         _store_save_index(counter)
     return {"ok": True, "error": None, "name": name,
             "counter": counter, "seed": 0}
-
-
-def _act_set_editor_source_from_job(args):
-    job = _get_job(int(args["jobId"]))
-    if (not job or job["status"] != "completed" or not job["image_key"]
-            or _read_file(job["image_key"]) is None):
-        return {"ok": False, "error": "生成結果が見つかりませんでした。",
-                "source": _editor_source_view()}
-    _set_editor_source("job", job_id=job["id"])
-    return {"ok": True, "error": None, "source": _editor_source_view()}
-
-
-def _act_clear_editor_source(args):
-    _clear_editor_source()
-    return {"ok": True, "error": None, "source": _editor_source_view()}
-
-
-def _act_get_source_image(args):
-    return {"source": _editor_source_view("source_image")}
-
-
-def _act_adopt_editor_source(args):
-    src = _load_editor_source()
-    if not src:
-        return {"ok": False,
-                "error": "画像エリアに画像がありません。",
-                "source": _editor_source_view("source_image")}
-    _set_editor_source(src["kind"], job_id=src["job_id"],
-                       upload_id=src["upload_id"], table="source_image")
-    return {"ok": True, "error": None,
-            "source": _editor_source_view("source_image")}
-
-
-def _act_clear_source_image(args):
-    _clear_editor_source("source_image")
-    return {"ok": True, "error": None,
-            "source": _editor_source_view("source_image")}
 
 
 def _act_create_job(args):
@@ -1357,6 +1283,7 @@ def _act_create_edited_job(args):
     if display:
         display_key = f"jobs/{job_id}.display.jpg"
         _write_file(display_key, display)
+    _write_thumb(image_key, png_bytes)
     used_params = {
         "edited": True,
         "sourceKind": source_kind,
@@ -1380,10 +1307,8 @@ def _act_create_edited_job(args):
         used_params=json.dumps(used_params, ensure_ascii=False),
         error=None,
     )
-    try:
-        _set_editor_source("job", job_id=job_id)
-    except Exception:  # noqa: BLE001 - the job itself is recorded
-        pass
+    # Client-managed selection: the client points its Editor at
+    # the returned jobId itself.
     return {"ok": True, "jobId": job_id, "error": None}
 
 
@@ -1402,9 +1327,9 @@ def _act_poll_generation_job(args):
 
 
 def _act_delete_jobs(args):
+    # Selections are client-managed: the client drops its own
+    # selection of a deleted job when it reconciles the list.
     deleted = 0
-    src = _load_editor_source()
-    img_src = _load_editor_source("source_image")
     with _DB_LOCK:
         conn = _db()
         try:
@@ -1416,18 +1341,10 @@ def _act_delete_jobs(args):
                     continue
                 conn.execute("DELETE FROM jobs WHERE id = ?",
                              (int(job_id),))
-                if (src and src["kind"] == "job"
-                        and src["job_id"] == int(job_id)):
-                    conn.execute(
-                        "DELETE FROM editor_source WHERE id = 1")
-                    src = None
-                if (img_src and img_src["kind"] == "job"
-                        and img_src["job_id"] == int(job_id)):
-                    conn.execute(
-                        "DELETE FROM source_image WHERE id = 1")
-                    img_src = None
                 _delete_file(row["image_key"])
                 _delete_file(row["display_key"])
+                if row["image_key"]:
+                    _delete_file(_thumb_key_for(row["image_key"]))
                 mask = os.path.join(
                     _STATE["data_dir"], "masks", f"{int(job_id)}.png")
                 if os.path.isfile(mask):
@@ -1538,17 +1455,11 @@ ACTIONS = {
     "saveSettings": _act_save_settings,
     "savePrompt": _act_save_prompt,
     "listJobs": _act_list_jobs,
-    "getEditorSource": _act_get_editor_source,
+    "getJobUsedParams": _act_get_job_used_params,
     "uploadEditorImage": _act_upload_editor_image,
     "listUploadImages": _act_list_upload_images,
-    "setEditorSourceFromUpload": _act_set_editor_source_from_upload,
     "deleteUploadImage": _act_delete_upload_image,
     "saveUploadImage": _act_save_upload_image,
-    "setEditorSourceFromJob": _act_set_editor_source_from_job,
-    "clearEditorSource": _act_clear_editor_source,
-    "getSourceImage": _act_get_source_image,
-    "adoptEditorSource": _act_adopt_editor_source,
-    "clearSourceImage": _act_clear_source_image,
     "createJob": _act_create_job,
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,
