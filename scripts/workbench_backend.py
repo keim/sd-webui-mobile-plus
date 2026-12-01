@@ -172,6 +172,20 @@ def _init_db():
             conn.execute(
                 "ALTER TABLE upload_images ADD COLUMN height INTEGER")
             conn.commit()
+        # Generation-metadata columns, filled from a PNG's
+        # embedded infotext at upload time when present.
+        for col, decl in (
+            ("negative_prompt", "TEXT"), ("result_seed", "INTEGER"),
+            ("steps", "INTEGER"), ("cfg", "REAL"),
+            ("sampler", "TEXT"), ("scheduler", "TEXT"),
+            ("model", "TEXT"), ("mode", "TEXT"),
+            ("denoising_strength", "REAL"), ("lora_hashes", "TEXT"),
+            ("infotext", "TEXT"),
+        ):
+            if col not in upload_cols:
+                conn.execute(
+                    f"ALTER TABLE upload_images ADD COLUMN {col} {decl}")
+        conn.commit()
     finally:
         conn.close()
 
@@ -729,6 +743,115 @@ def _extract_png_prompt(data):
     return None
 
 
+_INFOTEXT_KEYS = (
+    "Steps", "Sampler", "CFG scale", "Seed", "Size", "Model hash",
+    "Model", "VAE hash", "VAE", "Clip skip", "Denoising strength",
+    "Schedule type", "Lora hashes", "Hires upscale", "Hires upscaler",
+    "ENSD", "Eta",
+)
+_INFOTEXT_SCHEDULERS = (
+    "SGM Uniform", "DDIM Uniform", "Align Your Steps", "Karras",
+    "Exponential", "Uniform", "Normal", "Simple", "Beta",
+)
+
+
+def _parse_infotext(text):
+    """Parse a WebUI infotext ("parameters" chunk) into the
+    generation fields it carries (2026-12-01: uploads fill every
+    column the metadata can provide). Best-effort — fields the
+    infotext does not carry stay absent from the result."""
+    out = {}
+    if not text:
+        return out
+    lines = text.split("\n")
+    steps_at = next(
+        (i for i, ln in enumerate(lines) if ln.startswith("Steps: ")),
+        None)
+    if steps_at is None:
+        prompt = _prompt_from_infotext(text)
+        if prompt:
+            out["prompt"] = prompt
+        return out
+    head = lines[:steps_at]
+    prompt_lines = []
+    negative_lines = []
+    in_negative = False
+    for ln in head:
+        if ln.startswith("Negative prompt:"):
+            in_negative = True
+            negative_lines.append(ln[len("Negative prompt:"):].strip())
+        elif in_negative:
+            negative_lines.append(ln)
+        else:
+            prompt_lines.append(ln)
+    prompt = "\n".join(prompt_lines).strip()
+    if prompt:
+        out["prompt"] = prompt
+    negative = "\n".join(negative_lines).strip()
+    if negative:
+        out["negativePrompt"] = negative
+    # The parameter line: "Key: Value, Key: Value, ..." — values
+    # may themselves contain ", " (quoted Lora hashes), so slice
+    # between known key positions instead of splitting.
+    params_line = lines[steps_at]
+    marks = []
+    for key in _INFOTEXT_KEYS:
+        m = re.search(r"(?:^|, )" + re.escape(key) + r": ", params_line)
+        if m:
+            marks.append((m.start(), m.end(), key))
+    marks.sort()
+    params = {}
+    for i, (_start, end, key) in enumerate(marks):
+        stop = marks[i + 1][0] if i + 1 < len(marks) else len(params_line)
+        value = params_line[end:stop].strip()
+        if value.endswith(","):
+            value = value[:-1].strip()
+        params[key] = value
+
+    def as_int(key):
+        try:
+            return int(params[key])
+        except (KeyError, ValueError):
+            return None
+
+    def as_float(key):
+        try:
+            return float(params[key])
+        except (KeyError, ValueError):
+            return None
+
+    if as_int("Steps") is not None:
+        out["steps"] = as_int("Steps")
+    if as_float("CFG scale") is not None:
+        out["cfg"] = as_float("CFG scale")
+    if as_int("Seed") is not None:
+        out["resultSeed"] = as_int("Seed")
+    if params.get("Model"):
+        out["model"] = params["Model"]
+    if as_float("Denoising strength") is not None:
+        out["denoisingStrength"] = as_float("Denoising strength")
+        out["mode"] = "img2img"
+    else:
+        out["mode"] = "txt2img"
+    if params.get("Lora hashes"):
+        out["loraHashes"] = params["Lora hashes"]
+    sampler = params.get("Sampler") or None
+    scheduler = params.get("Schedule type") or None
+    if sampler and not scheduler:
+        # Older infotexts fold the scheduler into the sampler
+        # name ("DPM++ 2M Karras").
+        for suffix in _INFOTEXT_SCHEDULERS:
+            if sampler.endswith(" " + suffix):
+                scheduler = suffix
+                sampler = sampler[: -len(suffix) - 1]
+                break
+    if sampler:
+        out["sampler"] = sampler
+    if scheduler:
+        out["scheduler"] = scheduler
+    return out
+
+
 def _upload_view(row):
     width, height = row["width"], row["height"]
     if width is None or height is None:
@@ -755,6 +878,20 @@ def _upload_view(row):
         "displayUrl": _file_url(row["display_key"] or row["image_key"]),
         "thumbUrl": _thumb_url(row["image_key"]),
         "prompt": row["prompt"],
+        # Generation metadata recovered from the PNG's infotext
+        # at upload time; each field is null when the metadata
+        # did not carry it (or there was none).
+        "negativePrompt": row["negative_prompt"],
+        "resultSeed": row["result_seed"],
+        "steps": row["steps"],
+        "cfg": row["cfg"],
+        "sampler": row["sampler"],
+        "scheduler": row["scheduler"],
+        "model": row["model"],
+        "mode": row["mode"],
+        "denoisingStrength": row["denoising_strength"],
+        "loraHashes": row["lora_hashes"],
+        "infotext": row["infotext"],
         "createdAt": row["created_at"],
     }
 
@@ -961,9 +1098,21 @@ def _act_upload_editor_image(args):
     else:
         return fail("画像の形式が PNG でも JPEG でもありません。")
 
-    # A PNG's embedded positive prompt (WebUI infotext) is taken
-    # into the record so the upload list can show it.
-    prompt = _extract_png_prompt(data) if ext == "png" else None
+    # A PNG's embedded WebUI infotext fills every generation
+    # column it carries (prompt, negative, seed, steps, sampler,
+    # model, ...); the raw infotext is kept on the record too.
+    # Without metadata the fields simply stay empty.
+    prompt = None
+    meta = {}
+    infotext = None
+    if ext == "png":
+        texts = _png_text_chunks(data)
+        if texts.get("parameters"):
+            infotext = texts["parameters"]
+            meta = _parse_infotext(infotext)
+            prompt = meta.get("prompt")
+        if prompt is None:
+            prompt = _extract_png_prompt(data)
 
     width = height = None
     try:
@@ -985,10 +1134,18 @@ def _act_upload_editor_image(args):
             cur = conn.execute(
                 "INSERT INTO upload_images (file_name, stored_name, "
                 "mime_type, byte_size, host_path, image_key, display_key, "
-                "prompt, width, height, created_at) VALUES "
-                "(?, '', ?, ?, '', '', NULL, ?, ?, ?, ?)",
+                "prompt, width, height, negative_prompt, result_seed, "
+                "steps, cfg, sampler, scheduler, model, mode, "
+                "denoising_strength, lora_hashes, infotext, created_at) "
+                "VALUES (?, '', ?, ?, '', '', NULL, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?, ?, ?)",
                 (args.get("fileName") or "", mime, len(data), prompt,
-                 width, height, _now_iso()),
+                 width, height, meta.get("negativePrompt"),
+                 meta.get("resultSeed"), meta.get("steps"),
+                 meta.get("cfg"), meta.get("sampler"),
+                 meta.get("scheduler"), meta.get("model"),
+                 meta.get("mode"), meta.get("denoisingStrength"),
+                 meta.get("loraHashes"), infotext, _now_iso()),
             )
             upload_id = cur.lastrowid
             stored_name = f"{upload_id}.{ext}"
