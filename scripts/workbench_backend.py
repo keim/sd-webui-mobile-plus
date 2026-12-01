@@ -1603,6 +1603,44 @@ def _act_delete_saved_images(args):
     return {"ok": True, "deleted": deleted}
 
 
+def _act_remove_background(args):
+    """Background removal for the process pane (2026-12-02):
+    relay the current layer's image to the sd-webui-rembg
+    extension's /rembg endpoint with the u2net model and return
+    the alpha PNG. The extension is optional — a 404 from the
+    endpoint means it is not installed, which the client turns
+    into the install notice. The first call on a fresh install
+    downloads the model, hence the long timeout."""
+    data_b64 = args.get("imageBase64") or ""
+    if not data_b64:
+        return {"ok": False, "error": "image required"}
+    payload = {
+        "input_image": data_b64,
+        "model": "u2net",
+        "return_mask": False,
+        "alpha_matting": False,
+    }
+    req = urllib.request.Request(
+        SDAPI_BASE + "/rembg",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {"ok": False, "error": "rembg_not_installed"}
+        return {"ok": False, "error": f"rembg http {e.code}"}
+    except Exception as e:  # noqa: BLE001 - relay failure
+        return {"ok": False, "error": f"rembg unreachable: {e}"}
+    image = body.get("image")
+    if not image:
+        return {"ok": False, "error": "rembg returned no image"}
+    return {"ok": True, "imageBase64": image}
+
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -1618,6 +1656,7 @@ ACTIONS = {
     "deleteUploadImage": _act_delete_upload_image,
     "saveUploadImage": _act_save_upload_image,
     "createJob": _act_create_job,
+    "removeBackground": _act_remove_background,
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,
     "deleteJobs": _act_delete_jobs,
