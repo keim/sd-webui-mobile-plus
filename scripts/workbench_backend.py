@@ -1603,21 +1603,40 @@ def _act_delete_saved_images(args):
     return {"ok": True, "deleted": deleted}
 
 
+# The models the pane's auto-select popup offers (all are
+# sessions of the installed rembg 2.0.50).
+_REMBG_MODELS = {
+    "u2net",
+    "u2netp",
+    "u2net_human_seg",
+    "silueta",
+    "isnet-general-use",
+    "isnet-anime",
+}
+
+
 def _act_remove_background(args):
-    """Background removal for the process pane (2026-12-02):
+    """Auto-select mask for the process pane (2026-12-02):
     relay the current layer's image to the sd-webui-rembg
-    extension's /rembg endpoint with the u2net model and return
-    the alpha PNG. The extension is optional — a 404 from the
-    endpoint means it is not installed, which the client turns
-    into the install notice. The first call on a fresh install
-    downloads the model, hence the long timeout."""
+    extension's /rembg endpoint with return_mask on and return
+    the grayscale MASK — the client turns it into the crop
+    selection (the mask path also sidesteps the endpoint's
+    premultiplied-RGB cutout). The model comes from the
+    client's popup, restricted to _REMBG_MODELS. The extension
+    is optional — a 404 from the endpoint means it is not
+    installed, which the client turns into the install notice.
+    The first call for a model downloads it, hence the long
+    timeout."""
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
+    model = args.get("model") or "u2net"
+    if model not in _REMBG_MODELS:
+        return {"ok": False, "error": f"unknown rembg model: {model}"}
     payload = {
         "input_image": data_b64,
-        "model": "u2net",
-        "return_mask": False,
+        "model": model,
+        "return_mask": True,
         "alpha_matting": False,
     }
     req = urllib.request.Request(
