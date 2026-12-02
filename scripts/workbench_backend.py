@@ -1773,6 +1773,65 @@ def _act_estimate_depth(args):
     except Exception as e:  # noqa: BLE001 - local inference failure
         return {"ok": False, "error": f"depth failed: {e}"}
 
+# --- Face detection (imgutils, 2026-12-03) -----------------
+# Anime face detection via dghs-imgutils (keim's choice over
+# wiring ADetailer): detect_faces runs a YOLOv8 model trained
+# on anime faces (deepghs/anime_face_detection on HF, level
+# "s", v1.4) through onnxruntime, which auto-picks the CUDA
+# provider of the GPU build installed for rembg. imgutils is
+# an OPTIONAL dependency, installed with --no-deps: its
+# metadata pins numpy <2 (Forge runs numpy 2.x) and its full
+# dependency set would clobber the onnxruntime GPU build. A
+# missing install surfaces as imgutils_unavailable, mirroring
+# rembg_unavailable. Inference is serialized on one lock; the
+# model downloads into the HF cache on first use.
+_FACE_LOCK = threading.Lock()
+
+
+def _detect_faces(data_b64):
+    """Detect anime faces; returns the boxes in NORMALIZED
+    coordinates (x, y, w, h as fractions of the input image)
+    with confidences, so the client can map them onto the
+    natural image whatever size was sent."""
+    from imgutils.detect.face import detect_faces
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(base64.b64decode(data_b64))).convert("RGB")
+    w, h = img.size
+    with _FACE_LOCK:
+        found = detect_faces(img, level="s")
+    faces = []
+    for (x0, y0, x1, y1), _label, conf in found:
+        faces.append(
+            {
+                "x": x0 / w,
+                "y": y0 / h,
+                "w": (x1 - x0) / w,
+                "h": (y1 - y0) / h,
+                "confidence": round(float(conf), 4),
+            }
+        )
+    return faces
+
+
+def _act_detect_faces(args):
+    """Face boxes for the process pane's crop selection: run
+    imgutils' anime face detector locally and return the
+    boxes — the client turns them into the crop selection.
+    The first call downloads the model, which can take a
+    while; the action runs on a threadpool thread, so the
+    WebUI event loop stays free."""
+    data_b64 = args.get("imageBase64") or ""
+    if not data_b64:
+        return {"ok": False, "error": "image required"}
+    try:
+        return {"ok": True, "faces": _detect_faces(data_b64)}
+    except ImportError:
+        return {"ok": False, "error": "imgutils_unavailable"}
+    except Exception as e:  # noqa: BLE001 - local inference failure
+        return {"ok": False, "error": f"face detection failed: {e}"}
+
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -1790,6 +1849,7 @@ ACTIONS = {
     "createJob": _act_create_job,
     "removeBackground": _act_remove_background,
     "estimateDepth": _act_estimate_depth,
+    "detectFaces": _act_detect_faces,
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,
     "deleteJobs": _act_delete_jobs,

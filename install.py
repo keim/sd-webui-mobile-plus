@@ -1,6 +1,8 @@
 # Mobile Plus installer: WebUI's launcher runs this file with
 # the venv's Python before the UI starts. It makes sure the
-# rembg library is present at the pinned version: the
+# backend's in-process libraries are present: rembg (pinned,
+# below) and dghs-imgutils for face detection (further
+# below). The rembg section: the
 # workbench backend's auto-select runs rembg in-process
 # (since 2026-12-02; the sd-webui-rembg extension is no
 # longer involved). The style mirrors sd-webui-rembg's own
@@ -35,3 +37,39 @@ try:
                 f"install {_dep}", f"{_dep} for sd-webui-mobile-plus")
 except Exception as e:  # noqa: BLE001 - never break WebUI startup
     print(f"[Mobile+] rembg install failed: {e}")
+
+# The face-detection action runs dghs-imgutils in-process
+# (since 2026-12-03). Its metadata pins numpy <2 (Forge runs
+# numpy 2.x — the detect path works with it in practice) and
+# its full dependency set would drag in a CPU onnxruntime
+# over the GPU build, so everything goes in with --no-deps:
+# the package itself plus the small modules its detect
+# import chain actually touches (list verified on illu,
+# 2026-12-03). Failures degrade to "imgutils_unavailable".
+_IMGUTILS_VERSION = "0.19.0"
+_IMGUTILS_DEPS = [
+    "hbutils", "hfutils", "deprecation", "urlobject",
+    "pyrfc6266", "wcmatch", "bracex", "bitmath",
+    "pytimeparse", "natsort", "random_user_agent",
+]
+
+try:
+    _installed = None
+    if launch.is_installed("dghs-imgutils"):
+        import importlib.metadata
+
+        try:
+            _installed = importlib.metadata.version("dghs-imgutils")
+        except Exception:  # noqa: BLE001 - treat as missing
+            _installed = None
+    if _installed != _IMGUTILS_VERSION:
+        launch.run_pip(
+            f"install dghs-imgutils=={_IMGUTILS_VERSION} --no-deps",
+            "imgutils for sd-webui-mobile-plus")
+    for _dep in _IMGUTILS_DEPS:
+        if not launch.is_installed(_dep):
+            launch.run_pip(
+                f"install {_dep} --no-deps",
+                f"{_dep} for sd-webui-mobile-plus")
+except Exception as e:  # noqa: BLE001 - never break WebUI startup
+    print(f"[Mobile+] imgutils install failed: {e}")
