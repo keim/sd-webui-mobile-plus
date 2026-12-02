@@ -1693,6 +1693,86 @@ def _act_remove_background(args):
     except Exception as e:  # noqa: BLE001 - local inference failure
         return {"ok": False, "error": f"rembg failed: {e}"}
 
+
+# --- Depth estimation （焦点深度， 2026-12-02) -------------------
+# Depth Anything V2 Small via transformers (already part of
+# Forge's stack — torch + transformers, no new dependency and
+# nothing for install.py to add). The HF model
+# (depth-anything/Depth-Anything-V2-Small-hf, Apache-2.0)
+# downloads on first use into the shared HF cache. The model
+# and processor are cached after the first load; inference is
+# serialized on one lock like rembg's. The result is the
+# relative depth min-max normalized to a grayscale PNG at the
+# input's size (bright = near, per the model's convention of
+# larger values closer — the client only uses DIFFERENCES
+# against a picked focal value, so the sign convention does
+# not matter to the blur).
+_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
+_DEPTH_STATE = {}
+_DEPTH_LOCK = threading.Lock()
+
+
+def _depth_map(data_b64):
+    """Estimate depth; returns the depth map as a base64
+    grayscale PNG at the input image's size."""
+    import torch
+    from PIL import Image
+    from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+    img = Image.open(io.BytesIO(base64.b64decode(data_b64))).convert("RGB")
+    with _DEPTH_LOCK:
+        if "model" not in _DEPTH_STATE:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            processor = AutoImageProcessor.from_pretrained(_DEPTH_MODEL_ID)
+            model = AutoModelForDepthEstimation.from_pretrained(_DEPTH_MODEL_ID)
+            model = model.to(device)
+            model.eval()
+            _DEPTH_STATE["processor"] = processor
+            _DEPTH_STATE["model"] = model
+            _DEPTH_STATE["device"] = device
+        processor = _DEPTH_STATE["processor"]
+        model = _DEPTH_STATE["model"]
+        device = _DEPTH_STATE["device"]
+        inputs = processor(images=img, return_tensors="pt")
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        with torch.no_grad():
+            depth = model(**inputs).predicted_depth
+        depth = torch.nn.functional.interpolate(
+            depth.unsqueeze(1),
+            size=(img.height, img.width),
+            mode="bicubic",
+            align_corners=False,
+        )[0, 0]
+        lo = float(depth.min())
+        hi = float(depth.max())
+        if hi > lo:
+            depth = (depth - lo) / (hi - lo)
+        else:
+            depth = torch.zeros_like(depth)
+        arr = (depth.clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
+    out = Image.fromarray(arr, mode="L")
+    buf = io.BytesIO()
+    out.save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _act_estimate_depth(args):
+    """Focus-depth depth map for the process pane: run Depth
+    Anything V2 Small locally and return the grayscale depth
+    PNG — the client picks a focal depth from it and composites
+    the blur itself. The first call downloads the model, which
+    can take a while; the action runs on a threadpool thread,
+    so the WebUI event loop stays free."""
+    data_b64 = args.get("imageBase64") or ""
+    if not data_b64:
+        return {"ok": False, "error": "image required"}
+    try:
+        return {"ok": True, "imageBase64": _depth_map(data_b64)}
+    except ImportError:
+        return {"ok": False, "error": "depth_unavailable"}
+    except Exception as e:  # noqa: BLE001 - local inference failure
+        return {"ok": False, "error": f"depth failed: {e}"}
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -1709,6 +1789,7 @@ ACTIONS = {
     "saveUploadImage": _act_save_upload_image,
     "createJob": _act_create_job,
     "removeBackground": _act_remove_background,
+    "estimateDepth": _act_estimate_depth,
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,
     "deleteJobs": _act_delete_jobs,
