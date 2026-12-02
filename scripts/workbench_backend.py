@@ -42,6 +42,16 @@ JOB_TIMEOUT_SECONDS = 300
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 JPEG_SIG = b"\xff\xd8\xff"
 
+# rembg (auto-select) keeps its model files with the other
+# background-removal models in <forge>/models/u2net. Point
+# U2NET_HOME there before rembg is ever imported — the import
+# itself is lazy (inside _rembg_mask), so setting it at module
+# load is early enough. This file lives at
+# <forge>/extensions/<ext>/scripts/workbench_backend.py.
+os.environ.setdefault("U2NET_HOME", os.path.realpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..", "..", "..", "models", "u2net")))
+
 _STATE = {"root": None, "data_dir": None, "db_path": None}
 _DB_LOCK = threading.RLock()
 _THREADS = {}
@@ -1603,142 +1613,85 @@ def _act_delete_saved_images(args):
     return {"ok": True, "deleted": deleted}
 
 
-# The models the pane's auto-select popup offers (all are
-# sessions of the installed rembg 2.0.50).
-_REMBG_MODELS = {
+# Auto-select models (2026-12-02 rework): all seven run
+# LOCALLY in this backend through the rembg library — the
+# sd-webui-rembg extension is no longer involved. rembg is
+# installed into the WebUI venv by the extension's install.py
+# (pinned at 2.0.71, --no-deps, mirroring how sd-webui-rembg
+# installs it); model files download on first use into
+# <forge>/models/u2net (U2NET_HOME, set at the top of this
+# module) — the files rembg 2.0.71 expects for BiRefNet are
+# byte-identical to the ones earlier placed there for the
+# previous hand-rolled inference, so they are reused as-is
+# (verified on illu 2026-12-02). The import is lazy so a
+# missing rembg degrades to the "rembg_unavailable" error
+# instead of breaking the backend. Sessions are cached per
+# model — EXCEPT birefnet-general, whose session peaks at
+# ~7.4GB of VRAM next to the WebUI's own usage on a 16GB
+# card (measured on illu 2026-12-02): it is built per call
+# and dropped. All inference is serialized on one lock: the
+# client is a single-user mobile pane, and concurrent
+# predicts would only multiply the VRAM peak.
+_AUTO_SELECT_MODELS = {
+    "birefnet-general",
+    "birefnet-general-lite",
     "u2net",
-    "u2net_human_seg",
-    "silueta",
     "isnet-general-use",
+    "silueta",
+    "u2net_human_seg",
     "isnet-anime",
 }
-
-# BiRefNet models run LOCALLY in this backend (2026-12-02):
-# the installed rembg 2.0.50 has no birefnet sessions, and
-# upgrading rembg inside the shared venv would risk the
-# working stack, so the backend feeds the ONNX files itself
-# through the (GPU) onnxruntime. The files live with the
-# other rembg models in <forge>/models/u2net (the unified
-# U2NET_HOME). The session is built per call and dropped
-# afterwards — NOT cached: measured on illu (2026-12-02),
-# birefnet-general loads in ~3s, infers in ~1s, and peaks
-# at ~7.4GB of VRAM next to the WebUI's own ~7.9GB — a
-# resident session would squeeze the SD checkpoint on the
-# 16GB card, while a rebuild costs only a few seconds on
-# an explicit user tap. (arena_extend_strategy=
-# kSameAsRequested was tried and OOMed on this stack; the
-# default arena fits.) The predict steps mirror rembg
-# 2.0.71's birefnet sessions exactly: resize to 1024x1024,
-# ImageNet normalize, sigmoid, min-max normalize, LANCZOS
-# back to the input size.
-_BIREFNET_MODELS = {
-    "birefnet-general": "birefnet-general.onnx",
-    "birefnet-general-lite": "birefnet-general-lite.onnx",
-}
+_PER_CALL_MODELS = {"birefnet-general"}
+_REMBG_SESSIONS = {}
+_REMBG_LOCK = threading.Lock()
 
 
-def _u2net_home():
-    # This file lives at
-    # <forge>/extensions/<ext>/scripts/workbench_backend.py.
-    return os.path.realpath(os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "..", "..", "..", "models", "u2net"))
-
-
-def _birefnet_session(model):
-    import onnxruntime as ort
-
-    path = os.path.join(_u2net_home(), _BIREFNET_MODELS[model])
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"birefnet model file missing: {_BIREFNET_MODELS[model]}")
-    return ort.InferenceSession(
-        path,
-        providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-
-
-def _birefnet_mask(data_b64, model):
-    """Run a BiRefNet model locally; returns the mask as a
-    base64 grayscale PNG (the /rembg relay's return_mask
-    contract)."""
-    import numpy as np
+def _rembg_mask(data_b64, model):
+    """Run a rembg session locally; returns the mask as a
+    base64 grayscale PNG."""
+    import rembg
     from PIL import Image
 
     img = Image.open(io.BytesIO(base64.b64decode(data_b64)))
-    size = img.size
-    im = img.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
-    ary = np.array(im)
-    ary = ary / max(float(np.max(ary)), 1e-6)
-    mean = (0.485, 0.456, 0.406)
-    std = (0.229, 0.224, 0.225)
-    tmp = np.zeros((ary.shape[0], ary.shape[1], 3))
-    for i in range(3):
-        tmp[:, :, i] = (ary[:, :, i] - mean[i]) / std[i]
-    tmp = tmp.transpose((2, 0, 1))[None, :, :, :].astype(np.float32)
-    sess = _birefnet_session(model)
-    outs = sess.run(None, {sess.get_inputs()[0].name: tmp})
-    pred = 1 / (1 + np.exp(-outs[0][:, 0, :, :]))
-    ma = float(np.max(pred))
-    mi = float(np.min(pred))
-    pred = (pred - mi) / max(ma - mi, 1e-6)
-    mask = Image.fromarray((np.squeeze(pred) * 255).astype("uint8"), mode="L")
-    mask = mask.resize(size, Image.Resampling.LANCZOS)
+    with _REMBG_LOCK:
+        if model in _PER_CALL_MODELS:
+            session = rembg.new_session(model)
+            try:
+                masks = session.predict(img)
+            finally:
+                del session
+        else:
+            session = _REMBG_SESSIONS.get(model)
+            if session is None:
+                session = rembg.new_session(model)
+                _REMBG_SESSIONS[model] = session
+            masks = session.predict(img)
+    mask = masks[0].convert("L")
     buf = io.BytesIO()
     mask.save(buf, "PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _act_remove_background(args):
-    """Auto-select mask for the process pane (2026-12-02):
-    relay the current layer's image to the sd-webui-rembg
-    extension's /rembg endpoint with return_mask on and return
-    the grayscale MASK — the client turns it into the crop
-    selection (the mask path also sidesteps the endpoint's
-    premultiplied-RGB cutout). The model comes from the
-    client's popup, restricted to _REMBG_MODELS. The extension
-    is optional — a 404 from the endpoint means it is not
-    installed, which the client turns into the install notice.
-    The first call for a model downloads it, hence the long
-    timeout."""
+    """Auto-select mask for the process pane: run the chosen
+    rembg model locally (see above) and return the grayscale
+    MASK — the client turns it into the crop selection. The
+    model comes from the client's popup, restricted to
+    _AUTO_SELECT_MODELS. The first call for a model downloads
+    it, which can take a while; the action runs on a
+    threadpool thread, so the WebUI event loop stays free."""
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
     model = args.get("model") or "u2net"
-    if model in _BIREFNET_MODELS:
-        try:
-            return {"ok": True, "imageBase64": _birefnet_mask(data_b64, model)}
-        except FileNotFoundError as e:
-            return {"ok": False, "error": str(e)}
-        except Exception as e:  # noqa: BLE001 - local inference failure
-            return {"ok": False, "error": f"birefnet failed: {e}"}
-    if model not in _REMBG_MODELS:
+    if model not in _AUTO_SELECT_MODELS:
         return {"ok": False, "error": f"unknown rembg model: {model}"}
-    payload = {
-        "input_image": data_b64,
-        "model": model,
-        "return_mask": True,
-        "alpha_matting": False,
-    }
-    req = urllib.request.Request(
-        SDAPI_BASE + "/rembg",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=600) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return {"ok": False, "error": "rembg_not_installed"}
-        return {"ok": False, "error": f"rembg http {e.code}"}
-    except Exception as e:  # noqa: BLE001 - relay failure
-        return {"ok": False, "error": f"rembg unreachable: {e}"}
-    image = body.get("image")
-    if not image:
-        return {"ok": False, "error": "rembg returned no image"}
-    return {"ok": True, "imageBase64": image}
-
+        return {"ok": True, "imageBase64": _rembg_mask(data_b64, model)}
+    except ImportError:
+        return {"ok": False, "error": "rembg_unavailable"}
+    except Exception as e:  # noqa: BLE001 - local inference failure
+        return {"ok": False, "error": f"rembg failed: {e}"}
 
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
