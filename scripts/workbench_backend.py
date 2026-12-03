@@ -28,6 +28,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -1674,12 +1676,13 @@ def _rembg_mask(data_b64, model):
 
 def _act_remove_background(args):
     """Auto-select mask for the process pane: run the chosen
-    rembg model locally (see above) and return the grayscale
-    MASK — the client turns it into the crop selection. The
-    model comes from the client's popup, restricted to
-    _AUTO_SELECT_MODELS. The first call for a model downloads
-    it, which can take a while; the action runs on a
-    threadpool thread, so the WebUI event loop stays free."""
+    rembg model in the aux worker (see the worker section
+    below) and return the grayscale MASK — the client turns
+    it into the crop selection. The model comes from the
+    client's popup, restricted to _AUTO_SELECT_MODELS. The
+    first call for a model downloads it, which can take a
+    while; the action runs on a threadpool thread, so the
+    WebUI event loop stays free."""
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
@@ -1687,10 +1690,11 @@ def _act_remove_background(args):
     if model not in _AUTO_SELECT_MODELS:
         return {"ok": False, "error": f"unknown rembg model: {model}"}
     try:
-        return {"ok": True, "imageBase64": _rembg_mask(data_b64, model)}
-    except ImportError:
-        return {"ok": False, "error": "rembg_unavailable"}
-    except Exception as e:  # noqa: BLE001 - local inference failure
+        return _aux_call(
+            {"kind": "removeBackground", "imageBase64": data_b64,
+             "model": model}
+        )
+    except Exception as e:  # noqa: BLE001 - worker failure
         return {"ok": False, "error": f"rembg failed: {e}"}
 
 
@@ -1758,19 +1762,20 @@ def _depth_map(data_b64):
 
 def _act_estimate_depth(args):
     """Focus-depth depth map for the process pane: run Depth
-    Anything V2 Small locally and return the grayscale depth
-    PNG — the client picks a focal depth from it and composites
-    the blur itself. The first call downloads the model, which
-    can take a while; the action runs on a threadpool thread,
-    so the WebUI event loop stays free."""
+    Anything V2 Small in the aux worker and return the
+    grayscale depth PNG — the client picks a focal depth from
+    it and composites the blur itself. The first call
+    downloads the model, which can take a while; the action
+    runs on a threadpool thread, so the WebUI event loop
+    stays free."""
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
     try:
-        return {"ok": True, "imageBase64": _depth_map(data_b64)}
-    except ImportError:
-        return {"ok": False, "error": "depth_unavailable"}
-    except Exception as e:  # noqa: BLE001 - local inference failure
+        return _aux_call(
+            {"kind": "estimateDepth", "imageBase64": data_b64}
+        )
+    except Exception as e:  # noqa: BLE001 - worker failure
         return {"ok": False, "error": f"depth failed: {e}"}
 
 # --- Face detection (imgutils, 2026-12-03) -----------------
@@ -1816,20 +1821,135 @@ def _detect_faces(data_b64):
 
 def _act_detect_faces(args):
     """Face boxes for the process pane's crop selection: run
-    imgutils' anime face detector locally and return the
-    boxes — the client turns them into the crop selection.
-    The first call downloads the model, which can take a
-    while; the action runs on a threadpool thread, so the
-    WebUI event loop stays free."""
+    imgutils' anime face detector in the aux worker and
+    return the boxes — the client turns them into the crop
+    selection. The first call downloads the model, which can
+    take a while; the action runs on a threadpool thread, so
+    the WebUI event loop stays free."""
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
     try:
-        return {"ok": True, "faces": _detect_faces(data_b64)}
-    except ImportError:
-        return {"ok": False, "error": "imgutils_unavailable"}
-    except Exception as e:  # noqa: BLE001 - local inference failure
+        return _aux_call(
+            {"kind": "detectFaces", "imageBase64": data_b64}
+        )
+    except Exception as e:  # noqa: BLE001 - worker failure
         return {"ok": False, "error": f"face detection failed: {e}"}
+
+
+# --- Auxiliary inference worker (2026-12-03) --------------
+# The three AI helpers above (_rembg_mask, _depth_map,
+# _detect_faces) no longer run in this process. In-process,
+# onnxruntime's CUDA arena and the cached sessions held
+# their peak VRAM until the WebUI restarted — about 10 GB
+# across one full pass of the features (birefnet-general-
+# lite alone retained 6.2 GB) — and generation eventually
+# starved into CUDA OOM. They now run in ONE child process
+# (scripts/aux_worker.py, which imports this module and
+# calls those same functions there). The backend spawns it
+# lazily on the first aux call and keeps it for the client's
+# process-pane session; the client's releaseAuxWorker call
+# (fired when it leaves the process pane) shuts it down and
+# its VRAM returns to the OS wholesale. Safety nets in the
+# worker: 15 idle minutes or stdin EOF (WebUI death) also
+# end it. Calls are serialized on _AUX_LOCK — the worker is
+# single-threaded, so responses always match requests.
+_AUX_LOCK = threading.Lock()
+_AUX = {"proc": None, "buf": b"", "next_id": 0}
+
+
+def _aux_spawn_locked():
+    script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "aux_worker.py"
+    )
+    stderr = subprocess.DEVNULL
+    data_dir = _STATE.get("data_dir")
+    if data_dir:
+        try:
+            stderr = open(  # noqa: SIM115 - worker's log for its life
+                os.path.join(data_dir, "aux-worker.log"), "ab"
+            )
+        except OSError:
+            stderr = subprocess.DEVNULL
+    proc = subprocess.Popen(
+        [sys.executable, script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr,
+    )
+    _AUX["proc"] = proc
+    _AUX["buf"] = b""
+
+
+def _aux_drop_locked():
+    proc = _AUX["proc"]
+    _AUX["proc"] = None
+    _AUX["buf"] = b""
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _aux_readline_locked(proc):
+    while b"\n" not in _AUX["buf"]:
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            raise RuntimeError("aux worker exited")
+        _AUX["buf"] += chunk
+    line, _AUX["buf"] = _AUX["buf"].split(b"\n", 1)
+    return line
+
+
+def _aux_call(payload):
+    """Send one request to the aux worker (spawning it when
+    needed) and return its response dict. Raises on worker
+    failure; the caller maps that to its public error."""
+    with _AUX_LOCK:
+        proc = _AUX["proc"]
+        if proc is None or proc.poll() is not None:
+            _aux_spawn_locked()
+            proc = _AUX["proc"]
+        _AUX["next_id"] += 1
+        req = dict(payload)
+        req["id"] = _AUX["next_id"]
+        try:
+            proc.stdin.write((json.dumps(req) + "\n").encode())
+            proc.stdin.flush()
+            res = json.loads(_aux_readline_locked(proc))
+        except Exception:
+            # A dead worker must not wedge later calls: drop
+            # the handle so the next call respawns it.
+            _aux_drop_locked()
+            raise
+        if res.get("id") != req["id"]:
+            _aux_drop_locked()
+            raise RuntimeError("aux worker response mismatch")
+        res.pop("id", None)
+        return res
+
+
+def _act_release_aux_worker(args):
+    """Client left the process pane: shut the aux worker down
+    so its VRAM is released before generation runs. A no-op
+    when no worker is running."""
+    with _AUX_LOCK:
+        proc = _AUX["proc"]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.stdin.write(b'{"kind": "shutdown"}\n')
+                proc.stdin.flush()
+                proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001 - fall back to kill
+                _aux_drop_locked()
+            else:
+                _AUX["proc"] = None
+                _AUX["buf"] = b""
+        else:
+            _AUX["proc"] = None
+            _AUX["buf"] = b""
+    return {"ok": True}
 
 
 ACTIONS = {
@@ -1850,6 +1970,7 @@ ACTIONS = {
     "removeBackground": _act_remove_background,
     "estimateDepth": _act_estimate_depth,
     "detectFaces": _act_detect_faces,
+    "releaseAuxWorker": _act_release_aux_worker,
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,
     "deleteJobs": _act_delete_jobs,
