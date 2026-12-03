@@ -97,6 +97,10 @@ def main():
             if not chunk:  # parent gone: the pipe closed
                 return
             buf += chunk
+            # A request line (base64 image) is usually much
+            # larger than one read: loop back and keep
+            # reading until a full line has arrived.
+            continue
         line, buf = buf.split(b"\n", 1)
         line = line.strip()
         if not line:
