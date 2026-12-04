@@ -1075,14 +1075,6 @@ def _act_list_jobs(args):
         conn.close()
 
 
-def _act_get_job_used_params(args):
-    """usedParams lives outside the list payload (it duplicates the
-    job's parameter columns); the history detail fetches it on
-    demand for one job."""
-    job = _get_job(int(args["jobId"]))
-    return {"usedParams": job["used_params"] if job else None}
-
-
 def _decode_base64_image(value):
     if not isinstance(value, str) or not value:
         return None
@@ -1961,7 +1953,6 @@ ACTIONS = {
     "saveSettings": _act_save_settings,
     "savePrompt": _act_save_prompt,
     "listJobs": _act_list_jobs,
-    "getJobUsedParams": _act_get_job_used_params,
     "uploadEditorImage": _act_upload_editor_image,
     "listUploadImages": _act_list_upload_images,
     "deleteUploadImage": _act_delete_upload_image,
