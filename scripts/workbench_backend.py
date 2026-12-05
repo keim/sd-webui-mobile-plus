@@ -158,6 +158,56 @@ def _init_db():
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN resize_mode INTEGER")
             conn.commit()
+        # Lineage columns (2026-12-05): parent_ref / root_ref
+        # hold image identities ("job:<id>" / "upload:<id>").
+        # A txt2img job is its own root; an img2img / edited
+        # job's parent is its source image and it inherits the
+        # parent's root. Backfill once, when the columns are
+        # first added: every existing job becomes its own root
+        # (pre-existing img2img jobs stay roots — their source
+        # was never recorded), then edited jobs recover their
+        # parent from used_params (which has carried the source
+        # since the edited-job flow exists), in id order so an
+        # edited parent already has its final root.
+        if "parent_ref" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN parent_ref TEXT")
+            conn.execute("ALTER TABLE jobs ADD COLUMN root_ref TEXT")
+            conn.commit()
+            conn.execute(
+                "UPDATE jobs SET root_ref = 'job:' || id "
+                "WHERE root_ref IS NULL")
+            conn.commit()
+            edited_rows = conn.execute(
+                "SELECT id, used_params FROM jobs "
+                "WHERE used_params IS NOT NULL ORDER BY id").fetchall()
+            for erow in edited_rows:
+                try:
+                    up = json.loads(erow["used_params"])
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(up, dict) or not up.get("edited"):
+                    continue
+                parent_ref = None
+                root_ref = None
+                if up.get("sourceKind") == "job" and up.get("sourceJobId"):
+                    parent_ref = f"job:{up['sourceJobId']}"
+                    prow = conn.execute(
+                        "SELECT root_ref FROM jobs WHERE id = ?",
+                        (up["sourceJobId"],)).fetchone()
+                    root_ref = (prow["root_ref"]
+                                if prow and prow["root_ref"]
+                                else parent_ref)
+                elif (up.get("sourceKind") == "upload"
+                        and up.get("sourceUploadId")):
+                    parent_ref = f"upload:{up['sourceUploadId']}"
+                    root_ref = parent_ref
+                if parent_ref is None:
+                    continue
+                conn.execute(
+                    "UPDATE jobs SET parent_ref = ?, root_ref = ? "
+                    "WHERE id = ?",
+                    (parent_ref, root_ref, erow["id"]))
+            conn.commit()
         # Legacy columns (the style weights, job_key and
         # extra_negative, removed 2026-11-26): drop them from
         # databases created while they existed. A failed drop is
@@ -412,6 +462,8 @@ def _job_view(row):
         "displayUrl": _file_url(row["display_key"]) if completed else None,
         "thumbUrl": _thumb_url(row["image_key"]) if completed else None,
         "loraHashes": row["lora_hashes"],
+        "parentRef": row["parent_ref"],
+        "rootRef": row["root_ref"],
         "error": row["error"],
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
@@ -1282,6 +1334,31 @@ def _act_create_job(args):
                 ),
             )
             job_id = cur.lastrowid
+            # Lineage: a txt2img job is its own root; an
+            # img2img job's parent is the source image (the
+            # client names it via sourceJobId / sourceUploadId)
+            # and it inherits the parent's root (an upload is
+            # its own root).
+            parent_ref = None
+            root_ref = f"job:{job_id}"
+            if (args.get("mode") or "txt2img") == "img2img":
+                if args.get("sourceJobId"):
+                    parent_ref = f"job:{int(args['sourceJobId'])}"
+                    prow = conn.execute(
+                        "SELECT root_ref FROM jobs WHERE id = ?",
+                        (int(args["sourceJobId"]),)).fetchone()
+                    if prow and prow["root_ref"]:
+                        root_ref = prow["root_ref"]
+                    else:
+                        root_ref = parent_ref
+                elif (args.get("initSource") == "upload"
+                        and args.get("sourceUploadId")):
+                    parent_ref = f"upload:{int(args['sourceUploadId'])}"
+                    root_ref = parent_ref
+            conn.execute(
+                "UPDATE jobs SET parent_ref = ?, root_ref = ? "
+                "WHERE id = ?",
+                (parent_ref, root_ref, job_id))
             conn.commit()
         finally:
             conn.close()
@@ -1433,6 +1510,19 @@ def _act_create_edited_job(args):
                 ),
             )
             job_id = cur.lastrowid
+            # Lineage: the edited job's parent is the image
+            # that was processed; it inherits the parent's
+            # root (an upload is its own root).
+            if src_job is not None:
+                parent_ref = f"job:{src_job['id']}"
+                root_ref = src_job["root_ref"] or parent_ref
+            else:
+                parent_ref = f"upload:{src_upload['id']}"
+                root_ref = parent_ref
+            conn.execute(
+                "UPDATE jobs SET parent_ref = ?, root_ref = ? "
+                "WHERE id = ?",
+                (parent_ref, root_ref, job_id))
             conn.commit()
         finally:
             conn.close()
