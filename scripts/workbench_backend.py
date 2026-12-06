@@ -1969,6 +1969,70 @@ def _act_detect_faces(args):
         return {"ok": False, "error": f"face detection failed: {e}"}
 
 
+# --- LaMa inpainting （消しゴム, 2026-12-06) -----------------
+# Object removal for the process pane's filter panel: the
+# client sends the target layer's image plus a grayscale
+# mask (white = remove) and simple-lama-inpainting's
+# TorchScript big-lama model fills the masked region in.
+# The package's metadata pins numpy <2 and pillow <10
+# (Forge runs numpy 2.x / pillow 13 — the inference path
+# uses only basic APIs of both and works in practice), so
+# install.py brings it in with --no-deps; its remaining
+# imports (torch, cv2) are Forge's own. The model file
+# (~200 MB) downloads from the package's GitHub release
+# into the torch hub cache on first use. The SimpleLama
+# instance is cached here (in the aux worker process) after
+# the first load; calls are serialized on one lock.
+_LAMA_STATE = {}
+_LAMA_LOCK = threading.Lock()
+
+
+def _lama_inpaint(image_b64, mask_b64):
+    """Inpaint the masked region; returns the result as a
+    base64 PNG at the input image's size."""
+    from PIL import Image
+    from simple_lama_inpainting import SimpleLama
+
+    img = Image.open(io.BytesIO(base64.b64decode(image_b64))).convert("RGB")
+    mask = Image.open(io.BytesIO(base64.b64decode(mask_b64))).convert("L")
+    if mask.size != img.size:
+        mask = mask.resize(img.size)
+    with _LAMA_LOCK:
+        lama = _LAMA_STATE.get("lama")
+        if lama is None:
+            lama = SimpleLama()
+            _LAMA_STATE["lama"] = lama
+        result = lama(img, mask)
+    # The package pads the input to a multiple of 8 before
+    # inference; if the model returns the padded size, crop
+    # back to the input's (padding is bottom/right only).
+    if result.size != img.size:
+        result = result.crop((0, 0, img.width, img.height))
+    buf = io.BytesIO()
+    result.convert("RGB").save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _act_lama_inpaint(args):
+    """LaMa object removal for the process pane: run the
+    model in the aux worker on the client's image + mask
+    pair and return the inpainted image. The first call
+    downloads the model (~200 MB), which can take a while;
+    the action runs on a threadpool thread, so the WebUI
+    event loop stays free."""
+    image_b64 = args.get("imageBase64") or ""
+    mask_b64 = args.get("maskBase64") or ""
+    if not image_b64 or not mask_b64:
+        return {"ok": False, "error": "image and mask required"}
+    try:
+        return _aux_call(
+            {"kind": "lamaInpaint", "imageBase64": image_b64,
+             "maskBase64": mask_b64}
+        )
+    except Exception as e:  # noqa: BLE001 - worker failure
+        return {"ok": False, "error": f"lama failed: {e}"}
+
+
 # --- Auxiliary inference worker (2026-12-03) --------------
 # The three AI helpers above (_rembg_mask, _depth_map,
 # _detect_faces) no longer run in this process. In-process,
@@ -2101,6 +2165,7 @@ ACTIONS = {
     "removeBackground": _act_remove_background,
     "estimateDepth": _act_estimate_depth,
     "detectFaces": _act_detect_faces,
+    "lamaInpaint": _act_lama_inpaint,
     "releaseAuxWorker": _act_release_aux_worker,
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,

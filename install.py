@@ -73,3 +73,33 @@ try:
                 f"{_dep} for sd-webui-mobile-plus")
 except Exception as e:  # noqa: BLE001 - never break WebUI startup
     print(f"[Mobile+] imgutils install failed: {e}")
+
+# The LaMa inpainting action （消しゴム filter, 2026-12-06)
+# runs simple-lama-inpainting in the aux worker. Its
+# metadata pins numpy <2 and pillow <10 (Forge runs numpy
+# 2.x / pillow 13 — the inference path works with them in
+# practice) and its declared deps would drag in a second
+# opencv build, so the package goes in with --no-deps: its
+# runtime imports (torch, numpy, cv2, PIL) are all part of
+# Forge's stack, and the `fire` package is only used by its
+# CLI entry point, which is never imported here. The model
+# file (~200 MB) downloads on first use into the torch hub
+# cache. Failures degrade to "lama_unavailable".
+_LAMA_VERSION = "0.1.2"
+
+try:
+    _installed = None
+    if launch.is_installed("simple-lama-inpainting"):
+        import importlib.metadata
+
+        try:
+            _installed = importlib.metadata.version(
+                "simple-lama-inpainting")
+        except Exception:  # noqa: BLE001 - treat as missing
+            _installed = None
+    if _installed != _LAMA_VERSION:
+        launch.run_pip(
+            f"install simple-lama-inpainting=={_LAMA_VERSION} --no-deps",
+            "simple-lama-inpainting for sd-webui-mobile-plus")
+except Exception as e:  # noqa: BLE001 - never break WebUI startup
+    print(f"[Mobile+] simple-lama-inpainting install failed: {e}")

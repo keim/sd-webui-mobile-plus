@@ -1,8 +1,9 @@
 """Auxiliary inference worker for the Mobile+ workbench.
 
 Spawned and owned by scripts/workbench_backend.py. The
-backend's three AI features — auto-select (rembg), focus
-depth (Depth Anything) and face detection (imgutils) — used
+backend's AI features — auto-select (rembg), focus
+depth (Depth Anything), face detection (imgutils) and
+LaMa inpainting (simple-lama-inpainting, added 2026-12-06) — used
 to run in the WebUI process itself, where onnxruntime's
 CUDA arena and the cached sessions held their peak VRAM
 until the WebUI restarted (~10 GB across a session,
@@ -60,6 +61,14 @@ def _handle(req):
                 "ok": True,
                 "faces": wb._detect_faces(req.get("imageBase64") or ""),
             }
+        if kind == "lamaInpaint":
+            return {
+                "ok": True,
+                "imageBase64": wb._lama_inpaint(
+                    req.get("imageBase64") or "",
+                    req.get("maskBase64") or "",
+                ),
+            }
         return {"ok": False, "error": f"unknown kind: {kind}"}
     except ImportError:
         return {
@@ -68,6 +77,7 @@ def _handle(req):
                 "removeBackground": "rembg_unavailable",
                 "estimateDepth": "depth_unavailable",
                 "detectFaces": "imgutils_unavailable",
+                "lamaInpaint": "lama_unavailable",
             }.get(kind, "unavailable"),
         }
     except Exception as e:  # noqa: BLE001 - reported to the client
@@ -75,6 +85,7 @@ def _handle(req):
             "removeBackground": "rembg failed",
             "estimateDepth": "depth failed",
             "detectFaces": "face detection failed",
+            "lamaInpaint": "lama failed",
         }.get(kind, "aux failed")
         return {"ok": False, "error": f"{prefix}: {e}"}
 
