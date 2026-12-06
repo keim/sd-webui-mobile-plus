@@ -2,8 +2,8 @@
 
 Spawned and owned by scripts/workbench_backend.py. The
 backend's AI features — auto-select (rembg), focus
-depth (Depth Anything), face detection (imgutils) and
-LaMa inpainting (simple-lama-inpainting, added 2026-12-06) — used
+depth (Depth Anything) and LaMa inpainting
+(simple-lama-inpainting, added 2026-12-06) — used
 to run in the WebUI process itself, where onnxruntime's
 CUDA arena and the cached sessions held their peak VRAM
 until the WebUI restarted (~10 GB across a session,
@@ -56,11 +56,6 @@ def _handle(req):
                 "ok": True,
                 "imageBase64": wb._depth_map(req.get("imageBase64") or ""),
             }
-        if kind == "detectFaces":
-            return {
-                "ok": True,
-                "faces": wb._detect_faces(req.get("imageBase64") or ""),
-            }
         if kind == "lamaInpaint":
             return {
                 "ok": True,
@@ -76,7 +71,6 @@ def _handle(req):
             "error": {
                 "removeBackground": "rembg_unavailable",
                 "estimateDepth": "depth_unavailable",
-                "detectFaces": "imgutils_unavailable",
                 "lamaInpaint": "lama_unavailable",
             }.get(kind, "unavailable"),
         }
@@ -84,7 +78,6 @@ def _handle(req):
         prefix = {
             "removeBackground": "rembg failed",
             "estimateDepth": "depth failed",
-            "detectFaces": "face detection failed",
             "lamaInpaint": "lama failed",
         }.get(kind, "aux failed")
         return {"ok": False, "error": f"{prefix}: {e}"}
