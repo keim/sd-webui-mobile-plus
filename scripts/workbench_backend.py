@@ -1279,7 +1279,13 @@ def _act_save_upload_image(args):
             "元画像ファイルを読み取れませんでした。")
     counter = _index_from_args(args)
     with _DB_LOCK:
-        name = f"{counter}-0"
+        # The saved name's seed: the upload's own seed when one
+        # was recovered from its infotext at upload time, else
+        # 0 (keim 2026-12-06).
+        seed = upload["result_seed"]
+        if seed is None:
+            seed = 0
+        name = f"{counter}-{seed}"
         file_ext = upload["stored_name"].rsplit(".", 1)[-1].lower()
         image_key = f"saved/{name}.{file_ext}"
         _write_file(image_key, data)
@@ -1289,11 +1295,11 @@ def _act_save_upload_image(args):
             if display:
                 display_key = f"saved/{name}.display.jpg"
                 _write_file(display_key, display)
-        _insert_saved(counter, 0, None, "upload", upload["id"], file_ext,
-                      image_key, display_key)
+        _insert_saved(counter, seed, None, "upload", upload["id"],
+                      file_ext, image_key, display_key)
         _store_save_index(counter)
     return {"ok": True, "error": None, "name": name,
-            "counter": counter, "seed": 0}
+            "counter": counter, "seed": seed}
 
 
 def _act_create_job(args):
@@ -1399,6 +1405,7 @@ def _act_create_edited_job(args):
     source_kind = args.get("sourceKind")
     src_job = None
     src_upload = None
+    src_saved = None
     conn = _db()
     try:
         if source_kind == "job":
@@ -1417,6 +1424,34 @@ def _act_create_edited_job(args):
                 return _fail("加工元のアップロード画像が見つかりません。")
             src_upload = dict(row)
             image_key = f"uploads/{src_upload['stored_name']}"
+        elif source_kind == "saved":
+            # A saved image is a first-class edit source (keim
+            # 2026-12-06, plan A): its own file is the base, and
+            # the record it was copied from (kept on the saved
+            # row) supplies the metadata inheritance when it
+            # still exists — the saved copy itself survives the
+            # origin's deletion.
+            row = conn.execute(
+                "SELECT * FROM saved_images WHERE id = ?",
+                (args.get("savedId"),)).fetchone()
+            if row is None:
+                return _fail("加工元の保存画像が見つかりません。")
+            src_saved = dict(row)
+            image_key = src_saved["image_key"]
+            if (src_saved["source_kind"] == "job"
+                    and src_saved["source_job_id"]):
+                jrow = conn.execute(
+                    "SELECT * FROM jobs WHERE id = ?",
+                    (src_saved["source_job_id"],)).fetchone()
+                if jrow is not None:
+                    src_job = dict(jrow)
+            elif (src_saved["source_kind"] == "upload"
+                    and src_saved["source_upload_id"]):
+                urow = conn.execute(
+                    "SELECT * FROM upload_images WHERE id = ?",
+                    (src_saved["source_upload_id"],)).fetchone()
+                if urow is not None:
+                    src_upload = dict(urow)
         else:
             return _fail("加工元の画像が指定されていません。")
     finally:
@@ -1495,7 +1530,8 @@ def _act_create_edited_job(args):
                     now,
                     src_job["model"] if src_job else None,
                     (src_job["prompt"] if src_job
-                     else src_upload["prompt"]),
+                     else src_upload["prompt"] if src_upload
+                     else None),
                     src_job["negative_prompt"] if src_job else None,
                     width, height,
                     src_job["seed_mode"] if src_job else None,
@@ -1512,8 +1548,20 @@ def _act_create_edited_job(args):
             job_id = cur.lastrowid
             # Lineage: the edited job's parent is the image
             # that was processed; it inherits the parent's
-            # root (an upload is its own root).
-            if src_job is not None:
+            # root (an upload is its own root). For a saved
+            # source the parent is the saved image itself and
+            # the root follows the record it was copied from
+            # (the saved image is its own root when that origin
+            # is unknown or gone).
+            if src_saved is not None:
+                parent_ref = f"saved:{src_saved['id']}"
+                if src_job is not None:
+                    root_ref = src_job["root_ref"] or f"job:{src_job['id']}"
+                elif src_upload is not None:
+                    root_ref = f"upload:{src_upload['id']}"
+                else:
+                    root_ref = parent_ref
+            elif src_job is not None:
                 parent_ref = f"job:{src_job['id']}"
                 root_ref = src_job["root_ref"] or parent_ref
             else:
@@ -1540,6 +1588,7 @@ def _act_create_edited_job(args):
         "sourceKind": source_kind,
         "sourceJobId": src_job["id"] if src_job else None,
         "sourceUploadId": src_upload["id"] if src_upload else None,
+        "sourceSavedId": src_saved["id"] if src_saved else None,
         "brightness": brightness,
         "saturation": saturation,
         "contrast": contrast,
@@ -1551,7 +1600,8 @@ def _act_create_edited_job(args):
         job_id,
         status="completed",
         phase=None,
-        result_seed=src_job["result_seed"] if src_job else None,
+        result_seed=(src_job["result_seed"] if src_job
+                     else src_saved["seed"] if src_saved else None),
         image_key=image_key,
         display_key=display_key,
         host_path=host_path,
