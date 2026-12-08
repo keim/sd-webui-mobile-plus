@@ -425,7 +425,21 @@ def _set_phase(job_id, phase):
     _update_job(job_id, **fields)
 
 
+def _job_flags(row):
+    # Markers that only exist inside used_params: edited jobs
+    # (saved from the process pane) carry "edited": true, and
+    # an inpaint run's payload copy carries a "mask" entry.
+    try:
+        up = json.loads(row["used_params"]) if row["used_params"] else {}
+    except Exception:
+        up = {}
+    if not isinstance(up, dict):
+        up = {}
+    return bool(up.get("edited")), "mask" in up
+
+
 def _job_view(row):
+    edited, has_mask = _job_flags(row)
     completed = row["status"] == "completed"
     host_path = row["host_path"]
     can_send = bool(
@@ -453,6 +467,8 @@ def _job_view(row):
         "sampler": row["sampler"],
         "scheduler": row["scheduler"],
         "mode": row["mode"],
+        "edited": edited,
+        "hasMask": has_mask,
         "denoisingStrength": row["denoising_strength"],
         "resizeMode": row["resize_mode"],
         "canSendToEditor": can_send,
