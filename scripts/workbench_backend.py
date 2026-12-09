@@ -116,6 +116,14 @@ def _init_db():
               image_key TEXT NOT NULL, display_key TEXT,
               created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS downloaded_files (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              file_name TEXT NOT NULL,
+              source_key TEXT,
+              image_key TEXT NOT NULL,
+              byte_size INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS editor_source (
               id INTEGER PRIMARY KEY CHECK (id = 1),
               kind TEXT NOT NULL, job_id INTEGER, upload_id INTEGER
@@ -2105,6 +2113,182 @@ def _act_release_aux_worker(args):
     return {"ok": True}
 
 
+def _downloaded_view(row):
+    return {
+        "id": row["id"],
+        "fileName": row["file_name"],
+        "sourceKey": row["source_key"],
+        "byteSize": row["byte_size"],
+        "imageUrl": _file_url(row["image_key"]),
+        "thumbUrl": _thumb_url(row["image_key"]),
+        "createdAt": row["created_at"],
+    }
+
+
+def _act_record_download(args):
+    """Keep a copy of a downloaded file under downloaded/
+    (keim 2026-12-09). Two sources: an existing workbench
+    file (sourceKey, copied byte-for-byte) or raw bytes
+    from the client (dataBase64 — the process pane's
+    exports exist only client-side). Only a thumbnail is
+    derived; no display JPEG is made for these copies."""
+    import base64
+
+    file_name = (args.get("fileName") or "").strip()
+    source_key = args.get("sourceKey") or None
+    data = None
+    if source_key:
+        # Copies of copies are pointless (the downloaded
+        # tab's own buttons point here), and only the
+        # known file families may be copied.
+        if source_key.startswith("downloaded/") or not (
+            source_key.startswith(("jobs/", "uploads/", "saved/"))
+        ):
+            return {"ok": False, "error": "unsupported source"}
+        data = _read_file(source_key)
+        if data is None:
+            return {"ok": False, "error": "source file not found"}
+        if not file_name:
+            file_name = source_key.rsplit("/", 1)[-1]
+    elif args.get("dataBase64"):
+        try:
+            data = base64.b64decode(args["dataBase64"])
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "error": "invalid dataBase64"}
+        if not file_name:
+            file_name = "download.png"
+    if data is None:
+        return {"ok": False, "error": "nothing to record"}
+    ext = "png"
+    tail = file_name.rsplit(".", 1)
+    if len(tail) == 2 and tail[1].lower() in ("png", "jpg", "jpeg", "webp"):
+        ext = tail[1].lower()
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            cur = conn.execute(
+                "INSERT INTO downloaded_files "
+                "(file_name, source_key, image_key, byte_size, created_at) "
+                "VALUES (?, ?, '', ?, ?)",
+                (file_name, source_key, len(data), _now_iso()))
+            new_id = cur.lastrowid
+            image_key = f"downloaded/{new_id}.{ext}"
+            conn.execute(
+                "UPDATE downloaded_files SET image_key = ? WHERE id = ?",
+                (image_key, new_id))
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM downloaded_files WHERE id = ?",
+                (new_id,)).fetchone()
+        finally:
+            conn.close()
+        _write_file(image_key, data)
+        _write_thumb(image_key, data)
+    return {"ok": True, "item": _downloaded_view(dict(row))}
+
+
+def _act_list_downloaded(args):
+    limit = args.get("limit") or 100
+    limit = max(1, min(200, int(limit)))
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM downloaded_files ORDER BY id DESC LIMIT ?",
+            (limit,)).fetchall()
+        return {"items": [_downloaded_view(dict(r)) for r in rows]}
+    finally:
+        conn.close()
+
+
+def _act_delete_downloaded(args):
+    deleted = 0
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            for item_id in args.get("ids") or []:
+                row = conn.execute(
+                    "SELECT image_key FROM downloaded_files WHERE id = ?",
+                    (int(item_id),)).fetchone()
+                if not row:
+                    continue
+                conn.execute(
+                    "DELETE FROM downloaded_files WHERE id = ?",
+                    (int(item_id),))
+                _delete_file(row["image_key"])
+                _delete_file(_thumb_key_for(row["image_key"]))
+                deleted += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "deleted": deleted}
+
+
+def _cleanup_downloaded():
+    """Startup sweep (keim 2026-12-09): downloaded copies
+    are temporary — anything generated more than a week
+    ago is removed, and the folder's file count plus the
+    removed count go to the startup log."""
+    from datetime import timedelta
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    removed = 0
+    kept_keys = set()
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            rows = conn.execute(
+                "SELECT id, image_key, created_at FROM downloaded_files"
+            ).fetchall()
+            for r in rows:
+                try:
+                    created = datetime.strptime(
+                        r["created_at"], "%Y-%m-%dT%H:%M:%S.%fZ"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    created = None
+                if created is not None and created < cutoff:
+                    conn.execute(
+                        "DELETE FROM downloaded_files WHERE id = ?",
+                        (r["id"],))
+                    _delete_file(r["image_key"])
+                    _delete_file(_thumb_key_for(r["image_key"]))
+                    removed += 1
+                else:
+                    kept_keys.add(r["image_key"])
+                    kept_keys.add(_thumb_key_for(r["image_key"]))
+            conn.commit()
+        finally:
+            conn.close()
+    folder = _file_path("downloaded")
+    total = 0
+    if folder and os.path.isdir(folder):
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                continue
+            key = f"downloaded/{name}"
+            if key not in kept_keys:
+                # Orphan (no live row): remove when old,
+                # keep while fresh (a record may be about
+                # to land).
+                try:
+                    mtime = datetime.fromtimestamp(
+                        os.path.getmtime(path), timezone.utc)
+                except OSError:
+                    continue
+                if mtime < cutoff:
+                    try:
+                        os.remove(path)
+                        removed += 1
+                    except OSError:
+                        pass
+                    continue
+            total += 1
+    print("[Mobile+] Downloaded storage: "
+          f"{total} files in downloaded/, "
+          f"removed {removed} expired at startup")
+
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -2129,6 +2313,9 @@ ACTIONS = {
     "saveJobImage": _act_save_job_image,
     "listSavedImages": _act_list_saved_images,
     "deleteSavedImages": _act_delete_saved_images,
+    "recordDownload": _act_record_download,
+    "listDownloaded": _act_list_downloaded,
+    "deleteDownloaded": _act_delete_downloaded,
 }
 
 
@@ -2145,6 +2332,7 @@ def register_workbench(app, extension_root):
     _STATE["db_path"] = os.path.join(_STATE["data_dir"], "workbench.db")
     os.makedirs(_STATE["data_dir"], exist_ok=True)
     _init_db()
+    _cleanup_downloaded()
 
     @app.post("/mobileplus/api/{action}")
     async def workbench_api(action: str, request: Request):
