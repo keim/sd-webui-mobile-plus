@@ -114,6 +114,7 @@ def _init_db():
               source_upload_id INTEGER,
               file_ext TEXT NOT NULL DEFAULT 'png',
               image_key TEXT NOT NULL, display_key TEXT,
+              params TEXT,
               created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS downloaded_files (
@@ -256,6 +257,12 @@ def _init_db():
                 conn.execute(
                     f"ALTER TABLE upload_images ADD COLUMN {col} {decl}")
         conn.commit()
+        saved_cols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(saved_images)")]
+        if "params" not in saved_cols:
+            conn.execute(
+                "ALTER TABLE saved_images ADD COLUMN params TEXT")
+            conn.commit()
     finally:
         conn.close()
 
@@ -1027,17 +1034,51 @@ def _save_image_response_fail(error):
             "counter": None, "seed": None}
 
 
+def _params_snapshot(row, edited=False, has_mask=False):
+    """The generation parameters of a job / upload row as a
+    JSON-able dict (camelCase keys, mirroring the job view).
+    Stored on a saved image at save time so the parameters
+    are inherited by the saved record itself and survive
+    the origin record's deletion (keim 2026-12-09)."""
+    if row is None:
+        return None
+    def _g(key):
+        try:
+            return row[key]
+        except (KeyError, IndexError):
+            return None
+    return {
+        "prompt": _g("prompt"),
+        "negativePrompt": _g("negative_prompt"),
+        "model": _g("model"),
+        "steps": _g("steps"),
+        "cfg": _g("cfg"),
+        "sampler": _g("sampler"),
+        "scheduler": _g("scheduler"),
+        "mode": _g("mode"),
+        "denoisingStrength": _g("denoising_strength"),
+        "width": _g("width"),
+        "height": _g("height"),
+        "loraHashes": _g("lora_hashes"),
+        "edited": bool(edited),
+        "hasMask": bool(has_mask),
+    }
+
+
 def _insert_saved(counter, seed, source_job_id, source_kind,
-                  source_upload_id, file_ext, image_key, display_key):
+                  source_upload_id, file_ext, image_key, display_key,
+                  params=None):
     with _DB_LOCK:
         conn = _db()
         try:
             conn.execute(
                 "INSERT INTO saved_images (counter, seed, source_job_id, "
                 "source_kind, source_upload_id, file_ext, image_key, "
-                "display_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "display_key, params, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (counter, seed, source_job_id, source_kind,
                  source_upload_id, file_ext, image_key, display_key,
+                 json.dumps(params, ensure_ascii=False) if params else None,
                  _now_iso()),
             )
             conn.commit()
@@ -1320,7 +1361,8 @@ def _act_save_upload_image(args):
                 display_key = f"saved/{name}.display.jpg"
                 _write_file(display_key, display)
         _insert_saved(counter, seed, None, "upload", upload["id"],
-                      file_ext, image_key, display_key)
+                      file_ext, image_key, display_key,
+                      params=_params_snapshot(upload))
         _store_save_index(counter)
     return {"ok": True, "error": None, "name": name,
             "counter": counter, "seed": seed}
@@ -1542,30 +1584,51 @@ def _act_create_edited_job(args):
     with _DB_LOCK:
         conn = _db()
         try:
+            snap = None
+            if src_saved is not None and src_saved.get("params"):
+                try:
+                    snap = json.loads(src_saved["params"]) or {}
+                except (TypeError, ValueError):
+                    snap = None
+            meta = src_job if src_job is not None else src_upload
+
+            def _inh(key, snap_key=None):
+                if meta is not None:
+                    try:
+                        v = meta[key]
+                    except (KeyError, IndexError):
+                        v = None
+                    if v is not None:
+                        return v
+                if snap is not None:
+                    return snap.get(snap_key or key)
+                return None
+
             cur = conn.execute(
                 "INSERT INTO jobs (kind, status, phase, phase_updated_at, "
                 "model, prompt, negative_prompt, width, "
                 "height, seed_mode, seed_input, steps, cfg, sampler, "
-                "scheduler, mode, denoising_strength, resize_mode, created_at, "
+                "scheduler, mode, denoising_strength, resize_mode, "
+                "lora_hashes, created_at, "
                 "updated_at) VALUES ('generate', 'running', "
                 "'saving', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?)",
+                "?, ?, ?, ?, ?)",
                 (
                     now,
-                    src_job["model"] if src_job else None,
-                    (src_job["prompt"] if src_job
-                     else src_upload["prompt"] if src_upload
-                     else None),
-                    src_job["negative_prompt"] if src_job else None,
+                    _inh("model"),
+                    _inh("prompt"),
+                    _inh("negative_prompt", "negativePrompt"),
                     width, height,
                     src_job["seed_mode"] if src_job else None,
                     src_job["seed_input"] if src_job else None,
-                    src_job["steps"] if src_job else None,
-                    src_job["cfg"] if src_job else None,
-                    src_job["sampler"] if src_job else None,
-                    src_job["scheduler"] if src_job else None,
-                    src_job["mode"] if src_job else "txt2img",
-                    None, None,
+                    _inh("steps"),
+                    _inh("cfg"),
+                    _inh("sampler"),
+                    _inh("scheduler"),
+                    _inh("mode") or "txt2img",
+                    _inh("denoising_strength", "denoisingStrength"),
+                    src_job["resize_mode"] if src_job else None,
+                    _inh("lora_hashes", "loraHashes"),
                     now, now,
                 ),
             )
@@ -1620,12 +1683,18 @@ def _act_create_edited_job(args):
         "drawing": drew,
         "drawingFull": bool(args.get("drawingFull")),
     }
+    inherited_seed = None
+    for _cand in (src_job, src_upload):
+        if _cand is not None and _cand.get("result_seed") is not None:
+            inherited_seed = _cand["result_seed"]
+            break
+    if inherited_seed is None and src_saved is not None:
+        inherited_seed = src_saved["seed"]
     _update_job(
         job_id,
         status="completed",
         phase=None,
-        result_seed=(src_job["result_seed"] if src_job
-                     else src_saved["seed"] if src_saved else None),
+        result_seed=inherited_seed,
         image_key=image_key,
         display_key=display_key,
         host_path=host_path,
@@ -1712,8 +1781,12 @@ def _act_save_job_image(args):
             if display:
                 display_key = f"saved/{name}.display.jpg"
                 _write_file(display_key, display)
+        job_edited, job_has_mask = _job_flags(job)
         _insert_saved(counter, seed, job["id"], "job", None, "png",
-                      image_key, display_key)
+                      image_key, display_key,
+                      params=_params_snapshot(
+                          job, edited=job_edited,
+                          has_mask=job_has_mask))
         _store_save_index(counter)
     return {"ok": True, "error": None, "name": name,
             "counter": counter, "seed": seed}
@@ -1730,6 +1803,12 @@ def _act_list_saved_images(args):
         saved = []
         for r in rows:
             row = dict(r)
+            snap = {}
+            if row.get("params"):
+                try:
+                    snap = json.loads(row["params"]) or {}
+                except (TypeError, ValueError):
+                    snap = {}
             saved.append({
                 "id": row["id"],
                 "counter": row["counter"],
@@ -1743,6 +1822,14 @@ def _act_list_saved_images(args):
                 "displayUrl": _file_url(
                     row["display_key"] or row["image_key"]),
                 "createdAt": row["created_at"],
+                "prompt": snap.get("prompt"),
+                "negativePrompt": snap.get("negativePrompt"),
+                "model": snap.get("model"),
+                "mode": snap.get("mode"),
+                "edited": bool(snap.get("edited")),
+                "hasMask": bool(snap.get("hasMask")),
+                "width": snap.get("width"),
+                "height": snap.get("height"),
             })
         return {"saved": saved}
     finally:
