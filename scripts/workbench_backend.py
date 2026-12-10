@@ -2065,6 +2065,64 @@ def _lama_inpaint(image_b64, mask_b64):
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _act_sd_inpaint(args):
+    """SD inpainting for the process pane filter: one
+    /sdapi/v1/img2img pass over the client's image + mask
+    pair with the client's generation parameters. The image
+    is the composite of the layers below the current one and
+    the mask is the current layer's alpha (white = target;
+    `invert` flips the target to the unmasked area, exactly
+    like the generation flow's mask handling)."""
+    image_b64 = args.get("imageBase64") or ""
+    mask_b64 = args.get("maskBase64") or ""
+    if not image_b64 or not mask_b64:
+        return {"ok": False, "error": "image and mask required"}
+    try:
+        from PIL import Image
+        raw = base64.b64decode(image_b64)
+        with Image.open(io.BytesIO(raw)) as im:
+            width, height = im.size
+    except Exception:  # noqa: BLE001 - undecodable payload
+        return {"ok": False, "error": "image is not decodable"}
+    checkpoint = (args.get("checkpoint") or "").strip()
+    payload = {
+        "init_images": [image_b64],
+        "mask": mask_b64,
+        "prompt": args.get("prompt") or "",
+        "negative_prompt": args.get("negativePrompt") or "",
+        "steps": max(1, min(150, int(args.get("steps") or 20))),
+        "cfg_scale": float(args.get("cfg") or 7),
+        "sampler_name": args.get("sampler") or "DPM++ 2M",
+        "scheduler": args.get("scheduler") or "Automatic",
+        "denoising_strength": float(args.get("denoisingStrength") or 0.75),
+        "mask_blur": max(0, int(args.get("maskBlur") or 0)),
+        "inpainting_mask_invert": 1 if args.get("invert") else 0,
+        "inpainting_fill": int(args.get("inpaintingFill") or 1),
+        "inpaint_full_res": False,
+        "inpaint_full_res_padding": 32,
+        "resize_mode": 1,
+        "seed": -1,
+        "batch_size": 1,
+        "n_iter": 1,
+        "width": width,
+        "height": height,
+        "include_init_images": False,
+    }
+    if checkpoint:
+        payload["override_settings"] = {
+            "sd_model_checkpoint": checkpoint,
+        }
+        payload["override_settings_restore_afterwards"] = True
+    try:
+        res = _sdapi_post("/sdapi/v1/img2img", payload, timeout=900)
+    except Exception as e:  # noqa: BLE001 - sdapi failure
+        return {"ok": False, "error": f"inpaint failed: {e}"}
+    images = res.get("images") or []
+    if not images:
+        return {"ok": False, "error": "inpaint returned no image"}
+    return {"ok": True, "imageBase64": images[0]}
+
+
 def _act_lama_inpaint(args):
     """LaMa object removal for the process pane: run the
     model in the aux worker on the client's image + mask
@@ -2393,6 +2451,7 @@ ACTIONS = {
     "removeBackground": _act_remove_background,
     "estimateDepth": _act_estimate_depth,
     "lamaInpaint": _act_lama_inpaint,
+    "sdInpaint": _act_sd_inpaint,
     "releaseAuxWorker": _act_release_aux_worker,
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,
