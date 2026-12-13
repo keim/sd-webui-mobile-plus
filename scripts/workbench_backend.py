@@ -1701,6 +1701,11 @@ def _act_create_edited_job(args):
             break
     if inherited_seed is None and src_saved is not None:
         inherited_seed = src_saved["seed"]
+    if inherited_seed is None:
+        # No seed to inherit (e.g. a non-SD upload): carry the
+        # edited job's own id so the processed image stays
+        # saveable (keim 2026-12-13).
+        inherited_seed = job_id
     _update_job(
         job_id,
         status="completed",
@@ -1770,7 +1775,7 @@ def _act_save_job_image(args):
             or job["status"] != "completed" or not job["image_key"]):
         return _save_image_response_fail(
             "保存できる生成結果が見つかりませんでした。")
-    if job["result_seed"] is None:
+    if job["result_seed"] is None and not _job_flags(job)[0]:
         return _save_image_response_fail(
             "シードが記録されていない生成は保存できません。")
     data = _read_file(job["image_key"])
@@ -1782,7 +1787,11 @@ def _act_save_job_image(args):
             "元画像ファイルの形式が PNG ではありませんでした。")
     counter = _index_from_args(args)
     with _DB_LOCK:
+        # Edited jobs created before the seed fallback carry
+        # their job id as the seed substitute.
         seed = job["result_seed"]
+        if seed is None:
+            seed = job["id"]
         name = f"{counter}-{seed}"
         image_key = f"saved/{name}.png"
         _write_file(image_key, data)
