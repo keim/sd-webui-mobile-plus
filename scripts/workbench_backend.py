@@ -2118,8 +2118,9 @@ def _act_sd_inpaint(args):
         "mask_blur": max(0, int(args.get("maskBlur") or 0)),
         "inpainting_mask_invert": 1 if args.get("invert") else 0,
         "inpainting_fill": int(args.get("inpaintingFill") or 1),
-        "inpaint_full_res": False,
-        "inpaint_full_res_padding": 32,
+        "inpaint_full_res": bool(args.get("inpaintFullRes")),
+        "inpaint_full_res_padding": max(
+            0, int(args.get("inpaintFullResPadding") or 32)),
         "resize_mode": 1,
         "seed": -1,
         "batch_size": 1,
