@@ -123,6 +123,7 @@ def _init_db():
               source_key TEXT,
               image_key TEXT NOT NULL,
               byte_size INTEGER NOT NULL DEFAULT 0,
+              width INTEGER, height INTEGER,
               created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS editor_source (
@@ -262,6 +263,16 @@ def _init_db():
         if "params" not in saved_cols:
             conn.execute(
                 "ALTER TABLE saved_images ADD COLUMN params TEXT")
+            conn.commit()
+        # Downloaded copies carry their pixel dimensions for
+        # the list row (2026-12-13); older rows stay null.
+        downloaded_cols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(downloaded_files)")]
+        if "width" not in downloaded_cols:
+            conn.execute(
+                "ALTER TABLE downloaded_files ADD COLUMN width INTEGER")
+            conn.execute(
+                "ALTER TABLE downloaded_files ADD COLUMN height INTEGER")
             conn.commit()
     finally:
         conn.close()
@@ -2264,6 +2275,8 @@ def _downloaded_view(row):
         "fileName": row["file_name"],
         "sourceKey": row["source_key"],
         "byteSize": row["byte_size"],
+        "width": row["width"] if "width" in row.keys() else None,
+        "height": row["height"] if "height" in row.keys() else None,
         "imageUrl": _file_url(row["image_key"]),
         "thumbUrl": _thumb_url(row["image_key"]),
         "createdAt": row["created_at"],
@@ -2304,6 +2317,14 @@ def _act_record_download(args):
             file_name = "download.png"
     if data is None:
         return {"ok": False, "error": "nothing to record"}
+    width = height = None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            width, height = img.size
+    except Exception:  # noqa: BLE001
+        pass
     ext = "png"
     tail = file_name.rsplit(".", 1)
     if len(tail) == 2 and tail[1].lower() in ("png", "jpg", "jpeg", "webp"):
@@ -2313,9 +2334,11 @@ def _act_record_download(args):
         try:
             cur = conn.execute(
                 "INSERT INTO downloaded_files "
-                "(file_name, source_key, image_key, byte_size, created_at) "
-                "VALUES (?, ?, '', ?, ?)",
-                (file_name, source_key, len(data), _now_iso()))
+                "(file_name, source_key, image_key, byte_size, "
+                "width, height, created_at) "
+                "VALUES (?, ?, '', ?, ?, ?, ?)",
+                (file_name, source_key, len(data), width, height,
+                 _now_iso()))
             new_id = cur.lastrowid
             image_key = f"downloaded/{new_id}.{ext}"
             conn.execute(
