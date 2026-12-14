@@ -2125,8 +2125,11 @@ def _act_sd_inpaint(args):
         "seed": -1,
         "batch_size": 1,
         "n_iter": 1,
-        "width": width,
-        "height": height,
+        # Generation size is client-computed (keim 2026-12-14:
+        # inpaint crop-linked sizing / outpaint strip sizing);
+        # absent = the sent image's own size.
+        "width": max(64, int(args.get("genWidth") or width)),
+        "height": max(64, int(args.get("genHeight") or height)),
         "include_init_images": False,
     }
     if checkpoint:
@@ -2162,6 +2165,56 @@ def _act_lama_inpaint(args):
         )
     except Exception as e:  # noqa: BLE001 - worker failure
         return {"ok": False, "error": f"lama failed: {e}"}
+
+
+# --- Face detection (imgutils, restored 2026-12-14) -------
+# Anime face detection via dghs-imgutils (keim's choice over
+# wiring ADetailer): detect_faces runs a YOLOv8 model trained
+# on anime faces (deepghs/anime_face_detection on HF, level
+# "s", v1.4) through onnxruntime. imgutils is an OPTIONAL
+# dependency installed with --no-deps (see install.py); a
+# missing install surfaces as imgutils_unavailable. Runs in
+# the aux worker; the model downloads into the HF cache on
+# first use.
+_FACE_LOCK = threading.Lock()
+
+
+def _detect_faces(data_b64):
+    """Detect anime faces; boxes in NORMALIZED coordinates
+    (x, y, w, h as fractions of the input image) with
+    confidences."""
+    from imgutils.detect.face import detect_faces
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(base64.b64decode(data_b64))).convert("RGB")
+    w, h = img.size
+    with _FACE_LOCK:
+        found = detect_faces(img, level="s")
+    faces = []
+    for (x0, y0, x1, y1), _label, conf in found:
+        faces.append(
+            {
+                "x": x0 / w,
+                "y": y0 / h,
+                "w": (x1 - x0) / w,
+                "h": (y1 - y0) / h,
+                "confidence": round(float(conf), 4),
+            }
+        )
+    return faces
+
+
+def _act_detect_faces(args):
+    """Face boxes for the inpaint panel's 顔認識 (keim
+    2026-12-14): the client turns them into the mask
+    selection."""
+    data_b64 = args.get("imageBase64") or ""
+    if not data_b64:
+        return {"ok": False, "error": "image required"}
+    try:
+        return _aux_call({"kind": "detectFaces", "imageBase64": data_b64})
+    except Exception as e:  # noqa: BLE001 - worker failure
+        return {"ok": False, "error": f"face detection failed: {e}"}
 
 
 # --- Auxiliary inference worker (2026-12-03) --------------
@@ -2484,6 +2537,7 @@ ACTIONS = {
     "removeBackground": _act_remove_background,
     "estimateDepth": _act_estimate_depth,
     "lamaInpaint": _act_lama_inpaint,
+    "detectFaces": _act_detect_faces,
     "sdInpaint": _act_sd_inpaint,
     "releaseAuxWorker": _act_release_aux_worker,
     "createEditedJob": _act_create_edited_job,

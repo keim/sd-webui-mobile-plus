@@ -56,6 +56,11 @@ def _handle(req):
                 "ok": True,
                 "imageBase64": wb._depth_map(req.get("imageBase64") or ""),
             }
+        if kind == "detectFaces":
+            return {
+                "ok": True,
+                "faces": wb._detect_faces(req.get("imageBase64") or ""),
+            }
         if kind == "lamaInpaint":
             return {
                 "ok": True,
@@ -72,6 +77,7 @@ def _handle(req):
                 "removeBackground": "rembg_unavailable",
                 "estimateDepth": "depth_unavailable",
                 "lamaInpaint": "lama_unavailable",
+                "detectFaces": "imgutils_unavailable",
             }.get(kind, "unavailable"),
         }
     except Exception as e:  # noqa: BLE001 - reported to the client
@@ -79,6 +85,7 @@ def _handle(req):
             "removeBackground": "rembg failed",
             "estimateDepth": "depth failed",
             "lamaInpaint": "lama failed",
+            "detectFaces": "face detection failed",
         }.get(kind, "aux failed")
         return {"ok": False, "error": f"{prefix}: {e}"}
 
