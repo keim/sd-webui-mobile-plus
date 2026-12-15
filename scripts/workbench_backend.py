@@ -151,6 +151,14 @@ def _init_db():
               id INTEGER PRIMARY KEY CHECK (id = 1),
               value INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS trashed_items (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              kind TEXT NOT NULL,
+              file_name TEXT,
+              prompt TEXT,
+              payload TEXT NOT NULL,
+              deleted_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS generation_stats (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               job_id INTEGER, model TEXT,
@@ -278,7 +286,18 @@ def _init_db():
         conn.close()
 
 
+def _trash_dir():
+    root = _STATE.get("root") or os.path.dirname(_STATE["data_dir"])
+    return os.path.join(root, "trashbox")
+
+
 def _file_path(key):
+    if key and key.startswith("trashbox/"):
+        base = os.path.realpath(_trash_dir())
+        path = os.path.realpath(os.path.join(base, key[len("trashbox/"):]))
+        if path != base and not path.startswith(base + os.sep):
+            return None
+        return path
     base = os.path.realpath(os.path.join(_STATE["data_dir"], "files"))
     path = os.path.realpath(os.path.join(base, key))
     if path != base and not path.startswith(base + os.sep):
@@ -1323,6 +1342,189 @@ def _act_list_upload_images(args):
         conn.close()
 
 
+def _move_to_trash(conn, kind, row, file_name, prompt, keys):
+    """Move a deleted image's files into ./trashbox/<id>/
+    (keim 2026-12-15) and record enough to restore it."""
+    payload = {"row": row, "files": {}}
+    cur = conn.execute(
+        "INSERT INTO trashed_items (kind, file_name, prompt, payload,"
+        " deleted_at) VALUES (?, ?, ?, ?, ?)",
+        (kind, file_name, prompt, json.dumps(payload), _now_iso()))
+    trash_id = cur.lastrowid
+    dest_dir = os.path.join(_trash_dir(), str(trash_id))
+    os.makedirs(dest_dir, exist_ok=True)
+    for key in keys:
+        if not key:
+            continue
+        src = _file_path(key)
+        if src and os.path.isfile(src):
+            name = os.path.basename(key)
+            try:
+                os.replace(src, os.path.join(dest_dir, name))
+                payload["files"][key] = name
+            except OSError:
+                pass
+    conn.execute("UPDATE trashed_items SET payload = ? WHERE id = ?",
+                 (json.dumps(payload), trash_id))
+    return trash_id
+
+
+def _act_list_trash(args):
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM trashed_items ORDER BY id DESC").fetchall()
+        items = []
+        for r in rows:
+            try:
+                payload = json.loads(r["payload"]) or {}
+            except (TypeError, ValueError):
+                payload = {}
+            files = payload.get("files") or {}
+            thumb = None
+            for key, name in files.items():
+                if ".thumb." in name or ".display." in name:
+                    thumb = f"trashbox/{r['id']}/{name}"
+                    break
+            if thumb is None and files:
+                name = next(iter(files.values()))
+                thumb = f"trashbox/{r['id']}/{name}"
+            items.append({
+                "id": r["id"],
+                "kind": r["kind"],
+                "fileName": r["file_name"],
+                "prompt": r["prompt"],
+                "thumbUrl": _file_url(thumb),
+                "deletedAt": r["deleted_at"],
+            })
+        return {"items": items}
+    finally:
+        conn.close()
+
+
+def _restore_trash_item(conn, trash_id):
+    r = conn.execute("SELECT * FROM trashed_items WHERE id = ?",
+                     (trash_id,)).fetchone()
+    if not r:
+        return False
+    try:
+        payload = json.loads(r["payload"]) or {}
+    except (TypeError, ValueError):
+        payload = {}
+    row = payload.get("row") or {}
+    table = {"job": "jobs", "upload": "upload_images",
+             "saved": "saved_images"}.get(r["kind"])
+    if table and row:
+        cols = [c[1] for c in conn.execute(f"PRAGMA table_info({table})")]
+        use = [c for c in cols if c in row]
+        if "id" in use:
+            exists = conn.execute(
+                f"SELECT 1 FROM {table} WHERE id = ?",
+                (row["id"],)).fetchone()
+            if exists:
+                use.remove("id")
+        conn.execute(
+            f"INSERT INTO {table} ({', '.join(use)})"
+            f" VALUES ({', '.join('?' * len(use))})",
+            [row[c] for c in use])
+    for key, name in (payload.get("files") or {}).items():
+        src = os.path.join(_trash_dir(), str(trash_id), name)
+        dest = _file_path(key)
+        if dest and os.path.isfile(src):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                os.replace(src, dest)
+            except OSError:
+                pass
+    conn.execute("DELETE FROM trashed_items WHERE id = ?", (trash_id,))
+    try:
+        os.rmdir(os.path.join(_trash_dir(), str(trash_id)))
+    except OSError:
+        pass
+    return True
+
+
+def _delete_trash_item(conn, trash_id):
+    r = conn.execute("SELECT payload FROM trashed_items WHERE id = ?",
+                     (trash_id,)).fetchone()
+    if not r:
+        return False
+    try:
+        payload = json.loads(r["payload"]) or {}
+    except (TypeError, ValueError):
+        payload = {}
+    for name in (payload.get("files") or {}).values():
+        path = os.path.join(_trash_dir(), str(trash_id), name)
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    conn.execute("DELETE FROM trashed_items WHERE id = ?", (trash_id,))
+    try:
+        os.rmdir(os.path.join(_trash_dir(), str(trash_id)))
+    except OSError:
+        pass
+    return True
+
+
+def _act_restore_trash(args):
+    restored = 0
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            for item_id in args.get("ids") or []:
+                if _restore_trash_item(conn, int(item_id)):
+                    restored += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "restored": restored}
+
+
+def _act_delete_trash(args):
+    deleted = 0
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            for item_id in args.get("ids") or []:
+                if _delete_trash_item(conn, int(item_id)):
+                    deleted += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "deleted": deleted}
+
+
+def _cleanup_trash():
+    """Startup sweep: trash older than a week is deleted
+    permanently (keim 2026-12-15), like downloaded copies."""
+    from datetime import timedelta
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    removed = 0
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            rows = conn.execute(
+                "SELECT id, deleted_at FROM trashed_items").fetchall()
+            for r in rows:
+                try:
+                    deleted = datetime.strptime(
+                        r["deleted_at"], "%Y-%m-%dT%H:%M:%S.%fZ"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    deleted = None
+                if deleted is not None and deleted < cutoff:
+                    if _delete_trash_item(conn, r["id"]):
+                        removed += 1
+            conn.commit()
+        finally:
+            conn.close()
+    if removed:
+        print(f"[Mobile+] Trash: removed {removed} expired at startup")
+
+
 def _act_delete_upload_image(args):
     upload = _get_upload(int(args["uploadId"]))
     if not upload:
@@ -1333,14 +1535,21 @@ def _act_delete_upload_image(args):
     with _DB_LOCK:
         conn = _db()
         try:
+            row = conn.execute(
+                "SELECT * FROM upload_images WHERE id = ?",
+                (upload["id"],)).fetchone()
+            if row:
+                _move_to_trash(
+                    conn, "upload", dict(row),
+                    row["file_name"] or row["stored_name"],
+                    row["prompt"],
+                    [row["image_key"], row["display_key"],
+                     _thumb_key_for(row["image_key"])])
             conn.execute("DELETE FROM upload_images WHERE id = ?",
                          (upload["id"],))
             conn.commit()
         finally:
             conn.close()
-    _delete_file(upload["image_key"])
-    _delete_file(upload["display_key"])
-    _delete_file(_thumb_key_for(upload["image_key"]))
     return {"ok": True, "deleted": 1}
 
 
@@ -1745,16 +1954,20 @@ def _act_delete_jobs(args):
         try:
             for job_id in args.get("jobIds") or []:
                 row = conn.execute(
-                    "SELECT image_key, display_key FROM jobs WHERE id = ?",
+                    "SELECT * FROM jobs WHERE id = ?",
                     (int(job_id),)).fetchone()
                 if not row:
                     continue
+                keys = [row["image_key"], row["display_key"]]
+                if row["image_key"]:
+                    keys.append(_thumb_key_for(row["image_key"]))
+                _move_to_trash(
+                    conn, "job", dict(row),
+                    os.path.basename(row["image_key"])
+                    if row["image_key"] else f"{int(job_id)}.png",
+                    row["prompt"], keys)
                 conn.execute("DELETE FROM jobs WHERE id = ?",
                              (int(job_id),))
-                _delete_file(row["image_key"])
-                _delete_file(row["display_key"])
-                if row["image_key"]:
-                    _delete_file(_thumb_key_for(row["image_key"]))
                 mask = os.path.join(
                     _STATE["data_dir"], "masks", f"{int(job_id)}.png")
                 if os.path.isfile(mask):
@@ -1863,14 +2076,23 @@ def _act_delete_saved_images(args):
         try:
             for saved_id in args.get("ids") or []:
                 row = conn.execute(
-                    "SELECT image_key, display_key FROM saved_images "
-                    "WHERE id = ?", (int(saved_id),)).fetchone()
+                    "SELECT * FROM saved_images WHERE id = ?",
+                    (int(saved_id),)).fetchone()
                 if not row:
                     continue
+                prompt = None
+                if row["params"]:
+                    try:
+                        prompt = (json.loads(row["params"]) or {}).get("prompt")
+                    except (TypeError, ValueError):
+                        prompt = None
+                _move_to_trash(
+                    conn, "saved", dict(row),
+                    os.path.basename(row["image_key"]),
+                    prompt,
+                    [row["image_key"], row["display_key"]])
                 conn.execute("DELETE FROM saved_images WHERE id = ?",
                              (int(saved_id),))
-                _delete_file(row["image_key"])
-                _delete_file(row["display_key"])
                 deleted += 1
             conn.commit()
         finally:
@@ -2549,6 +2771,9 @@ ACTIONS = {
     "recordDownload": _act_record_download,
     "listDownloaded": _act_list_downloaded,
     "deleteDownloaded": _act_delete_downloaded,
+    "listTrash": _act_list_trash,
+    "restoreTrash": _act_restore_trash,
+    "deleteTrash": _act_delete_trash,
 }
 
 
@@ -2566,6 +2791,7 @@ def register_workbench(app, extension_root):
     os.makedirs(_STATE["data_dir"], exist_ok=True)
     _init_db()
     _cleanup_downloaded()
+    _cleanup_trash()
 
     @app.post("/mobileplus/api/{action}")
     async def workbench_api(action: str, request: Request):
