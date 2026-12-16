@@ -235,9 +235,6 @@
 .contain[uitype="sampling"] #sspp-switch-sampling {
     background-color: #ccc !important;
 }
-.contain[uitype="textsnippet"] #sspp-textsnippet {
-    background-color: #ccc !important;
-}
 
 .contain[uitype="checkpoints"] #sspp-checkpoints {
     background-color: #ccc !important;
@@ -251,30 +248,9 @@
 .contain[uitype="size"] #sspp-size {
     background-color: #ccc !important;
 }
-.contain[uitype="clip-t2i"] #sspp-clip-t2i {
-    background-color: #ccc !important;
-}
-.contain[uitype="clip-i2i"] #sspp-clip-i2i {
-    background-color: #ccc !important;
-}
-.contain[uitype="clip-out"] #sspp-clip-out {
-    background-color: #ccc !important;
-}
 
 /* Show/Hide elements based on UI type */
 .contain[uitype="size"] #sspp-size-selector {
-    display: flex;
-}
-.contain[uitype="textsnippet"] #sspp-text-selector {
-    display: flex;
-}
-.contain[uitype="clip-t2i"] #sspp-clip-selector {
-    display: flex;
-}
-.contain[uitype="clip-i2i"] #sspp-clip-selector {
-    display: flex;
-}
-.contain[uitype="clip-out"] #sspp-clip-selector {
     display: flex;
 }
 
@@ -285,21 +261,13 @@
 .contain[uitype="submenu"] .sspp-submenu,
 .contain[uitype="checkpoints"] .sspp-submenu,
 .contain[uitype="lora"] .sspp-submenu,
-.contain[uitype="batch"] .sspp-submenu,
-.contain[uitype="clip-t2i"] .sspp-submenu,
-.contain[uitype="clip-i2i"] .sspp-submenu,
-.contain[uitype="clip-out"] .sspp-submenu {
+.contain[uitype="batch"] .sspp-submenu {
     display: flex !important;
 }
 .contain[uitype="submenu"] #sspp-submenu-open,
 .contain[uitype="checkpoints"] #sspp-submenu-open,
 .contain[uitype="lora"] #sspp-submenu-open,
 .contain[uitype="batch"] #sspp-submenu-open,
-.contain[uitype="clip-t2i"] #sspp-submenu-open,
-.contain[uitype="clip-i2i"] #sspp-submenu-open,
-.contain[uitype="clip-out"] #sspp-submenu-open {
-    background-color: #ccc !important;
-}
 
 .sspp-texteditor {
     display: none !important;
@@ -447,16 +415,6 @@
 .contain[uitype="submenu"] #img2img_prompt_row,
 .contain[uitype="lora"] #txt2img_prompt_row,
 .contain[uitype="lora"] #img2img_prompt_row,
-.contain[uitype="textsnippet"] #txt2img_prompt_row,
-.contain[uitype="textsnippet"] #img2img_prompt_row,
-.contain[uitype="clip-t2i"] #txt2img_prompt_row,
-.contain[uitype="clip-t2i"] #img2img_prompt_row,
-.contain[uitype="clip-i2i"] #txt2img_prompt_row,
-.contain[uitype="clip-i2i"] #img2img_prompt_row,
-.contain[uitype="clip-out"] #txt2img_prompt_row,
-.contain[uitype="clip-out"] #img2img_prompt_row {
-    display: flex;
-}
 
 #lightboxModal,
 #modalImage {

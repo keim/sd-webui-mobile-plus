@@ -8,7 +8,6 @@ An extension that optimizes AUTOMATIC1111 Stable Diffusion WebUI for mobile devi
 
 - Injects customized stylesheets optimized for narrow screens
 - Organizes the interface with feature-based screen switching for efficient workflows
-- Displays candidate words with similar distances from prompt history; insert with one tap
 - Restores parameters from txt2img, img2img, and saved history files
 - Simple text snippet functionality: register frequently used strings and insert/remove with one click
 - Word-level cursor movement, range selection, wrapping phrases in parentheses, emphasis rate adjustments
@@ -65,7 +64,6 @@ Restart WebUI after installation.
 - **Negative / Render / Sampler / Batch / Checkpoints / Lora**: Switches displayed UI groups
 - **txt2img / img2img / saved**: Browse history files and restore parameters
 - **prev / select / next / emph / -0.1 / +0.1**: Word selection and emphasis editing
-- **Snippet**: Display text snippet list
 - **Size**: Set size from base pixel size, block size, and aspect ratio
 - **ExtractCSS**: Disable mobile UI mode
 
@@ -95,7 +93,6 @@ Restart WebUI after installation.
 - **-0.1 / +0.1**:
   Adjusts the first emphasis value after cursor position by 0.1 units (e.g., `(word:1.2)`).
 - **Candidate display**:
-  Shows up to 6 candidate words sorted by proximity from prompt history and allows insertion.
 
 ### 5. History recall features
 
@@ -109,7 +106,6 @@ Restart WebUI after installation.
 
 ### 6. Text snippet registration, insertion, and removal features
 
-- Snippets are saved in LocalStorage as `sspp_text_list`.
 - Open Text menu to view the list; click labels to insert into current prompt.
 - If equivalent text already exists (numbers in emphasis notation and consecutive spaces are excluded), it removes it as a toggle action.
 - Edit and delete (by entering empty text) available via the edit button for each row.
@@ -145,13 +141,10 @@ sd-webui-mobile-plus/
    javascript/
       responsive_design.js
       modules/
-         candidate_operations.js
-         clipboard_selector.js
          file_info_api.js
          geminiapi.js
          sd_generated_image.js
          size_selector.js
-         text_selector.js
          ui_controller.js
          word_operations.js
    responsive.css

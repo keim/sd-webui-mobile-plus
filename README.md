@@ -8,7 +8,6 @@ AUTOMATIC1111 Stable Diffusion WebUI をスマートフォン向けに最適化�
 
 - 狭い画面で作業しやすいようにカスタマイズされたスタイルシートを挿入
 - インターフェイスを整理して機能毎に画面を切り替える方式を採用する事で作業を効率化
-- 過去のプロンプトから距離の近いワードを候補として表示、挿入
 - txt2img、img2img、saved の履歴ファイルを選択してパラメータを復元
 - シンプルなテキストスニペット機能。よく使う文字列を登録して、1クリックで挿入/除去
 - 単語単位のカーソル移動・範囲選択機能、選択範囲をカッコで囲う機能、重み表現の増減機能
@@ -65,7 +64,6 @@ git clone https://github.com/keim/sd-webui-mobile-plus
 - Negative / Render / Sampler / Batch / Checkpoints / Lora: 表示UIの切替
 - txt2img / img2img / saved: 履歴ファイルの参照・設定復元
 - prev / select / next / emph / -0.1 / +0.1: 単語選択と強調編集
-- Snippet: テキストスニペット表示
 - Size: 基準ピクセルサイズ・ブロックサイズ・アスペクト比からサイズを設定
 - ExtractCSS: モバイルUIモードの解除
 
@@ -94,8 +92,6 @@ git clone https://github.com/keim/sd-webui-mobile-plus
    選択中の語句を `( ... )` で囲み、重み表現を整形します。
 - `-0.1` / `+0.1`:
    カーソル位置より後で最初に出現するを重み表現を 0.1 単位で増減します（例: `(word:1.2)`）。
-- 候補表示:
-   プロンプト履歴から算出した単語間の距離の近い順に、最大6件の候補を表示して挿入できます。
 
 ### 5. 履歴呼び出し機能
 
@@ -146,13 +142,10 @@ sd-webui-mobile-plus/
    javascript/
       responsive_design.js
       modules/
-         candidate_operations.js
-         clipboard_selector.js
          file_info_api.js
          geminiapi.js
          sd_generated_image.js
          size_selector.js
-         text_selector.js
          ui_controller.js
          word_operations.js
    responsive.css
