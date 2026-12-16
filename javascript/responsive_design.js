@@ -98,10 +98,6 @@ function _setupMenuButtons() {
     onclick('sspp-inject-css', () => {
         ssppUI.togglePanel(_sspp_toggleResponsiveCSS(true));
     });
-    onclick('sspp-inject-css-full', () => {
-        ssppUI.togglePanel(_sspp_toggleResponsiveCSS(true));
-        document.body.requestFullscreen();
-    });
     // CSS Extraction ボタン
     onclick('sspp-extract-css', () => {
         ssppUI.togglePanel(_sspp_toggleResponsiveCSS(false));
@@ -174,12 +170,6 @@ function _setupMenuButtons() {
     onclick('sspp-generate', e => {
         ssppUI.generate();
     });
-
-    // Standalone mode の場合、フルスクリーンボタンを非表示にする
-    if (_isStandaloneMode()) {
-        const fullscreenBtn = document.getElementById('sspp-inject-css-full');
-        if (fullscreenBtn) fullscreenBtn.style.display = 'none';
-    }
 
     ssppUI.root().appendChild(panel);
 }

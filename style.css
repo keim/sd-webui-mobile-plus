@@ -34,7 +34,7 @@ html[sspp-mobile-panel="true"] .contain {
 .sspp-panel > .sspp-panel-column.hidden {
     display: none;
 }
-.sspp-panel button {
+.sspp-panel button, .sspp-panel a {
     pointer-events: auto;
     position: relative;
     flex: 1 1 0;
@@ -247,8 +247,13 @@ html[sspp-mobile-panel="true"] .contain {
 #sspp-extract-css {
     background-image: url('./svg/power.svg');
 }
-#sspp-inject-css-full {
-    background-image: url('./svg/fullscreen.svg');
+#sspp-inject-css {
+    flex-grow: 1;
+}
+#sspp-new-interface {
+    flex-grow: 4;
+    background-image: url('./svg/sparkles.svg');
+    text-decoration: none;
 }
 #sspp-switch-nega {
     background-image: url('./svg/receipt-text-minus.svg');
