@@ -18,7 +18,6 @@ async function insertPanel() {
 // グローバル変数
 let ssppUI = null;
 let sspp_sizeSelector = null;
-let sspp_textSelector = null;
 let sspp_wordOps = null;
 let _moduleLoadPromise = null;
 const _moduleCacheKey = `${Date.now()}`;
@@ -44,7 +43,6 @@ async function _initialize() {
 
     ssppUI.initialize();
     sspp_sizeSelector.initialize();
-    sspp_textSelector.initialize();
 
 
     _setupMenuButtons();
@@ -63,14 +61,12 @@ async function _loadModules() {
         import(cachePath("./modules/file_info_api.js")),
         import(cachePath("./modules/ui_controller.js")),
         import(cachePath("./modules/size_selector.js")),
-        import(cachePath("./modules/text_selector.js")),
         import(cachePath("./modules/word_operations.js")),
     ]).then(([
             imageModule, 
             fileInfoModule, 
             uiModule, 
             sizeModule, 
-            textModule, 
             wordModule
         ]) => {
             const fileInfoAPI = fileInfoModule.FileInfoAPI;
@@ -79,7 +75,6 @@ async function _loadModules() {
             ssppUI = new uiModule.UIController(fileInfoAPI);
             sspp_wordOps = new wordModule.WordOperations(ssppUI);
             sspp_sizeSelector = new sizeModule.SizeSelector(ssppUI);
-            sspp_textSelector = new textModule.TextSelector(ssppUI);
         }
     ).catch((err) => {
         _moduleLoadPromise = null;
@@ -126,10 +121,6 @@ function _setupMenuButtons() {
         ssppUI.changePanelUIType("sampling");
     });
     // [text snippet selector]
-    onclick('sspp-textsnippet', e => {
-        ssppUI.changePanelUIType("textsnippet");
-        sspp_textSelector?.updateToggleStates();
-    });
     // [Menu]
     onclick('sspp-submenu-open', e => {
         ssppUI.changePanelUIType("submenu");

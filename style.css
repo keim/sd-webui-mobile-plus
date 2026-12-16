@@ -98,34 +98,6 @@ html[sspp-mobile-panel="true"] .contain {
 }
 
 
-/* text selector */
-#sspp-text-selector .sspp-text-item {
-    pointer-events: auto;
-    width: 100%;
-    flex: 0 0 2rem;
-    display: flex;
-    position: relative;
-    flex-direction: row;
-    padding: 0.2rem 0.6rem;
-    color: #333;
-    background-color: #eee;
-    border-radius: 5px;
-    margin: 0.1rem 0rem;
-    z-index: 100;
-}
-#sspp-text-selector .sspp-text-item>.sspp-text-item-label {
-    flex: 1 1 auto;
-    display: flex;
-    align-items: center;
-    font-size: 0.8rem;
-}
-#sspp-text-selector .sspp-text-item>.sspp-text-item-button {
-    flex: 0 0 auto;
-    width: 1.6rem;
-    margin-left: 0.4rem;
-    background-size: contain;
-    background-position: center;
-}
 
 /* size selector */
 #sspp-size-selector {
@@ -259,95 +231,11 @@ html[sspp-mobile-panel="true"] .contain {
 /* clip selector */
 
 
-/* テキストセレクター */
-#sspp-text-selector {
-    flex-direction: column;
-    justify-content: center;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.2rem;
-}
 
-.sspp-text-item {
-    pointer-events: auto;
-    flex: 0 0 100%;
-    width: 100%;
-    box-sizing: border-box;
-    display: flex;
-    position: relative;
-    flex-direction: row;
-    padding: 0.4rem 2.4rem 0.4rem 0.6rem;
-    align-items: center;
-    gap: 0.4rem;
-    border-radius: 5px;
-    border-style: solid;
-    border-width: 1px;
-    border-color: #999;
-    color: #333;
-    background-color: #fff;
-    z-index: 100;
-}
-.sspp-text-item.is-toggled {
-    border-color: #2a6df4;
-    background-color: #edf4ff;
-}
-.sspp-text-item.is-toggled::before {
-    content: "\2713";
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 1rem;
-    height: 1rem;
-    border-radius: 50%;
-    background-color: #2a6df4;
-    color: #fff;
-    font-size: 0.65rem;
-    font-weight: bold;
-    flex: 0 0 1rem;
-}
 
-.sspp-text-item-label {
-    flex: 1 1 auto;
-    min-width: 0;
-    display: block;
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 0.75rem;
-    padding: 0;
-    user-select: none;
-    color: #333;
-}
-.sspp-text-item.is-toggled .sspp-text-item-label {
-    color: #1e4da8;
-    font-weight: 600;
-}
 
-.sspp-text-item-label:hover {
-    background-color: #f0f0f0;
-    border-radius: 3px;
-}
 
-.sspp-text-item>button.sspp-text-item-edit {
-    position: absolute;
-    right: 0.4rem;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 1.6rem;
-    height: 1.6rem;
-    padding: 0;
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 3px;
-    cursor: pointer;
-    font-size: 0.6rem;
-    color: #333;
-}
 
-.sspp-text-item-edit:hover {
-    background-color: rgba(0, 0, 0, 0.06);
-}
 
 /* Word selector */
 .word-select #sspp-currword {
@@ -388,9 +276,6 @@ html[sspp-mobile-panel="true"] .contain {
     background-image: url('./svg/resize.svg');
 }
 */
-#sspp-textsnippet {
-    background-image: url('./svg/clipboard-text-multiple.svg');
-}
 #sspp-prevword {
     background-image: url('./svg/arrow-expand-left.svg');
 }
@@ -412,10 +297,7 @@ html[sspp-mobile-panel="true"] .contain {
 #sspp-size-register {
     background-image: url('./svg/plus.svg');
 }
-button.sspp-text-item-edit {
-    background-image: url('./svg/pencil.svg');
-}
-#sspp-generate {
+button#sspp-generate {
     color: var(--button-primary-text-color) !important;
     border-color: var(--button-primary-border-color) !important;
     background: var(--button-primary-background-fill) !important;
