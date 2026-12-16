@@ -362,81 +362,6 @@ def process_latest_images():
     print(f"[Mobile+] Extracted {len(prompts)} prompts from latest images")
     return prompts
 
-def get_images_from_directory(dir_path: str, start: int = 0, count: int = 50) -> dict:
-    try:
-        webui_root = os.getcwd()
-        full_dir = os.path.join(webui_root, dir_path)
-
-        if not os.path.exists(full_dir):
-            print(f"[Mobile+] Image directory not found: {full_dir}")
-            return {"success": False, "images": [], "message": "Directory not found"}
-        
-        # Get all PNG files sorted by modification time (newest first)
-        search_pattern = os.path.join(full_dir, "**", "*.png")
-        image_files = glob.glob(search_pattern, recursive=True)
-        image_files.sort(key=os.path.getmtime, reverse=True)
-
-        images = []
-        # query parameter で指定されたstartから開始してcount数だけ処理
-        for image_path in image_files[start:start + count]:
-            pnginfo = extract_pnginfo(image_path)
-            
-            if pnginfo:
-                # convert image_path to image url link (relative to webui root) and URL-encode
-                rel_path = os.path.relpath(image_path, webui_root).replace(os.sep, '/')
-                url = f"file={quote(rel_path)}"
-                
-                # Create image data with all parameters
-                image_data = {
-                    "url": url,
-                    "positive_prompt": pnginfo['positive_prompt'].strip(),
-                    "negative_prompt": pnginfo['negative_prompt'].strip(),
-                    "width": pnginfo['width'],
-                    "height": pnginfo['height'],
-                    "size": pnginfo['size'],
-                    "steps": pnginfo['steps'],
-                    "sampler": pnginfo['sampler'],
-                    "cfg_scale": pnginfo['cfg_scale'],
-                    "seed": pnginfo['seed'],
-                    "model": pnginfo['model'],
-                    "model_hash": pnginfo['model_hash'],
-                    "denoising_strength": pnginfo['denoising_strength'],
-                    "clip_skip": pnginfo['clip_skip'],
-                    "ensd": pnginfo['ensd'],
-                    "version": pnginfo['version'],
-                    "hires_upscale": pnginfo['hires_upscale'],
-                    "hires_steps": pnginfo['hires_steps'],
-                    "hires_upscaler": pnginfo['hires_upscaler'],
-                    "vae": pnginfo['vae'],
-                    "vae_hash": pnginfo['vae_hash'],
-                    "lora_hashes": pnginfo['lora_hashes'],
-                    "ti_hashes": pnginfo['ti_hashes'],
-                    "schedule_type": pnginfo['schedule_type'],
-                    "schedule_rho": pnginfo['schedule_rho'],
-                    "sgm_noise_multiplier": pnginfo['sgm_noise_multiplier']
-                }
-                
-                # Add any additional unknown parameters
-                for key, value in pnginfo.items():
-                    if key not in image_data and key != 'all_params_text':
-                        image_data[key] = value
-                
-                images.append(image_data)
-
-        return {
-            "success": True, 
-            "images": images,
-            "total": len(images),
-            "start": start,
-            "count": count
-        }
-    except Exception as e:
-        print(f"[Mobile+] Error in get_images_from_directory: {e}")
-        import traceback
-        traceback.print_exc()
-        return {"success": False, "images": [], "message": str(e)}
-
-# Fetch remote image with size limit and content type check
 def fetch_remote_image(url: str, timeout: int = 10, max_bytes: int = 20 * 1024 * 1024):
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -487,21 +412,6 @@ def on_app_started(demo, app: FastAPI):
     @app.get(PWA_ICON_PATH_TEMPLATE.format(size=512))
     async def pwa_icon_512():
         return _pwa_icon_response(512)
-
-    @app.get("/api/mobile-plus/txt2img")
-    async def txt2img(start: int = Query(0, ge=0), count: int = Query(50, ge=1, le=500)):
-        result = get_images_from_directory(shared.opts.outdir_txt2img_samples, start, count)
-        return result
-    
-    @app.get("/api/mobile-plus/img2img")
-    async def img2img(start: int = Query(0, ge=0), count: int = Query(50, ge=1, le=500)):
-        result = get_images_from_directory(shared.opts.outdir_img2img_samples, start, count)
-        return result
-    
-    @app.get("/api/mobile-plus/outdir")
-    async def outdir(start: int = Query(0, ge=0), count: int = Query(50, ge=1, le=500)):
-        result = get_images_from_directory(shared.opts.outdir_save, start, count)
-        return result
 
     @app.get("/api/mobile-plus/proxy-image")
     async def proxy_image(url: str = Query(..., min_length=8, max_length=2048)):

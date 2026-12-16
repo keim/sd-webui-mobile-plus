@@ -93,7 +93,7 @@ export class UIController {
         this._lastPromptArea = null;
         this._eventReciever = null;
         this._backupPromptCronId = null;
-        this._submenuTabNames = ["checkpoints", "lora", "batch", "clip-t2i", "clip-i2i", "clip-out"];
+        this._submenuTabNames = ["checkpoints", "lora", "batch"];
         this._submenuTab = "checkpoints";
         this.fileInfoAPI = fileInfoAPI;
     }

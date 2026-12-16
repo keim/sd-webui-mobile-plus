@@ -5,7 +5,6 @@ async function insertPanel() {
     await _retireLegacyPWA();
 
     ssppUI.updateSizeLabel();
-    sspp_clipSelector.refresh();
     sspp_candOps.updateCandidateButtons("__first__");
 
     // Standalone mode の場合、自動的に CSS Injection を有効にする
@@ -21,7 +20,6 @@ async function insertPanel() {
 let ssppUI = null;
 let sspp_sizeSelector = null;
 let sspp_textSelector = null;
-let sspp_clipSelector = null;
 let sspp_candOps = null;
 let sspp_wordOps = null;
 let _moduleLoadPromise = null;
@@ -49,7 +47,6 @@ async function _initialize() {
     ssppUI.initialize();
     sspp_sizeSelector.initialize();
     sspp_textSelector.initialize();
-    sspp_clipSelector.initialize();
 
     ssppUI.addSafeEventListener("textarea", "keyup", () => sspp_candOps.show());
 
@@ -71,7 +68,6 @@ async function _loadModules() {
         import(cachePath("./modules/ui_controller.js")),
         import(cachePath("./modules/size_selector.js")),
         import(cachePath("./modules/text_selector.js")),
-        import(cachePath("./modules/clipboard_selector.js")),
         import(cachePath("./modules/candidate_operations.js")),
         import(cachePath("./modules/word_operations.js")),
     ]).then(([
@@ -80,7 +76,6 @@ async function _loadModules() {
             uiModule, 
             sizeModule, 
             textModule, 
-            clipboardModule, 
             candidateModule, 
             wordModule
         ]) => {
@@ -92,7 +87,6 @@ async function _loadModules() {
             sspp_candOps = new candidateModule.CandidateOperations(ssppUI);
             sspp_sizeSelector = new sizeModule.SizeSelector(ssppUI);
             sspp_textSelector = new textModule.TextSelector(ssppUI);
-            sspp_clipSelector = new clipboardModule.ClipboardSelector(ssppUI, fileInfoAPI);
         }
     ).catch((err) => {
         _moduleLoadPromise = null;
@@ -173,21 +167,6 @@ function _setupMenuButtons() {
     // [Batch Props]
     onclick('sspp-switch-batch', e => {
         ssppUI.changePanelUIType("batch");
-    });
-    // [txt2img Clipboard selector]
-    onclick('sspp-clip-t2i', async e => {
-        ssppUI.changePanelUIType("clip-t2i");
-        await sspp_clipSelector?.loadBySubmenu("clip-t2i");
-    });
-    // [img2img Clipboard selector]
-    onclick('sspp-clip-i2i', async e => {
-        ssppUI.changePanelUIType("clip-i2i");
-        await sspp_clipSelector?.loadBySubmenu("clip-i2i");
-    });
-    // [Output Clipboard selector]
-    onclick('sspp-clip-out', async e => {
-        ssppUI.changePanelUIType("clip-out");
-        await sspp_clipSelector?.loadBySubmenu("clip-out");
     });
 
     // [Previous word]
