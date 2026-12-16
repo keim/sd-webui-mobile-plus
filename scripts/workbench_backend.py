@@ -140,7 +140,9 @@ def _init_db():
             CREATE TABLE IF NOT EXISTS workspace_state (
               id INTEGER PRIMARY KEY CHECK (id = 1),
               settings TEXT NOT NULL DEFAULT '',
-              prompt TEXT NOT NULL DEFAULT ''
+              prompt TEXT NOT NULL DEFAULT '',
+              downloaded_retention_days INTEGER NOT NULL DEFAULT 30,
+              trash_retention_days INTEGER NOT NULL DEFAULT 30
             );
             CREATE TABLE IF NOT EXISTS word_dictionary (
               id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -174,6 +176,14 @@ def _init_db():
         # Column migrations for databases created before the
         # column existed (CREATE TABLE IF NOT EXISTS never adds
         # columns to an existing table).
+        ws_cols = [r[1] for r in
+                   conn.execute("PRAGMA table_info(workspace_state)")]
+        for col in ("downloaded_retention_days", "trash_retention_days"):
+            if col not in ws_cols:
+                conn.execute(
+                    f"ALTER TABLE workspace_state ADD COLUMN {col}"
+                    " INTEGER NOT NULL DEFAULT 30")
+        conn.commit()
         job_cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)")]
         if "resize_mode" not in job_cols:
             conn.execute(
@@ -1160,17 +1170,65 @@ def _act_save_text_snippets(args):
     return {"ok": True}
 
 
+def _retention_days():
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT downloaded_retention_days, trash_retention_days"
+            " FROM workspace_state WHERE id = 1").fetchone()
+        if not row:
+            return 30, 30
+        return (row["downloaded_retention_days"] or 30,
+                row["trash_retention_days"] or 30)
+    finally:
+        conn.close()
+
+
+def _act_set_retention(args):
+    values = {}
+    for key, col in (("downloadedDays", "downloaded_retention_days"),
+                     ("trashDays", "trash_retention_days")):
+        raw = args.get(key)
+        if raw is None:
+            continue
+        if (not isinstance(raw, int) or isinstance(raw, bool)
+                or raw < 1 or raw > 3650):
+            return {"ok": False,
+                    "error": "保存期間は 1 以上の整数（日）で指定してください。"}
+        values[col] = raw
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO workspace_state (id) VALUES (1)")
+            for col, value in values.items():
+                conn.execute(
+                    f"UPDATE workspace_state SET {col} = ? WHERE id = 1",
+                    (value,))
+            conn.commit()
+        finally:
+            conn.close()
+    downloaded, trash = _retention_days()
+    return {"ok": True, "error": None,
+            "downloadedDays": downloaded, "trashDays": trash}
+
+
 def _act_get_workspace_state(args):
     conn = _db()
     try:
         row = conn.execute(
             "SELECT settings, prompt FROM workspace_state WHERE id = 1"
         ).fetchone()
+        downloaded_days, trash_days = _retention_days()
         if not row:
             return {"settings": "", "prompt": "",
-                    "saveIndex": _stored_save_index()}
+                    "saveIndex": _stored_save_index(),
+                    "downloadedRetentionDays": downloaded_days,
+                    "trashRetentionDays": trash_days}
         return {"settings": row["settings"], "prompt": row["prompt"],
-                "saveIndex": _stored_save_index()}
+                "saveIndex": _stored_save_index(),
+                "downloadedRetentionDays": downloaded_days,
+                "trashRetentionDays": trash_days}
     finally:
         conn.close()
 
@@ -1504,7 +1562,8 @@ def _cleanup_trash():
     permanently (keim 2026-12-15), like downloaded copies."""
     from datetime import timedelta
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=_retention_days()[1])
     removed = 0
     with _DB_LOCK:
         conn = _db()
@@ -2686,7 +2745,8 @@ def _cleanup_downloaded():
     removed count go to the startup log."""
     from datetime import timedelta
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=_retention_days()[0])
     removed = 0
     kept_keys = set()
     with _DB_LOCK:
@@ -2777,6 +2837,7 @@ ACTIONS = {
     "listTrash": _act_list_trash,
     "restoreTrash": _act_restore_trash,
     "deleteTrash": _act_delete_trash,
+    "setRetention": _act_set_retention,
 }
 
 
