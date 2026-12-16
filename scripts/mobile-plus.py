@@ -348,7 +348,7 @@ def process_latest_images():
         pnginfo = extract_pnginfo(image_path)
         # convert image_path to image url link (relative to webui root) and URL-encode
         rel_path = os.path.relpath(image_path, webui_root).replace(os.sep, '/')
-        url = f"/file={quote(rel_path)}"
+        url = f"file={quote(rel_path)}"
 
         if pnginfo:
             # Trim whitespace, replace consecutive whitespace (including full-width) with single space, and avoid duplicates
@@ -384,7 +384,7 @@ def get_images_from_directory(dir_path: str, start: int = 0, count: int = 50) ->
             if pnginfo:
                 # convert image_path to image url link (relative to webui root) and URL-encode
                 rel_path = os.path.relpath(image_path, webui_root).replace(os.sep, '/')
-                url = f"/file={quote(rel_path)}"
+                url = f"file={quote(rel_path)}"
                 
                 # Create image data with all parameters
                 image_data = {

@@ -17,17 +17,17 @@ export class FileInfoAPI {
 
     // txt2img 画像を取得
     static fetchTxt2Img(start = 0, count = 50) {
-        return FileInfoAPI._fetchImages(`/api/mobile-plus/txt2img?start=${start}&count=${count}`);
+        return FileInfoAPI._fetchImages(`api/mobile-plus/txt2img?start=${start}&count=${count}`);
     }
 
     // img2img 画像を取得
     static fetchImg2Img(start = 0, count = 50) {
-        return FileInfoAPI._fetchImages(`/api/mobile-plus/img2img?start=${start}&count=${count}`);
+        return FileInfoAPI._fetchImages(`api/mobile-plus/img2img?start=${start}&count=${count}`);
     }
 
     // 全保存画像を取得
     static fetchOutdirSave(start = 0, count = 50) {
-        return FileInfoAPI._fetchImages(`/api/mobile-plus/outdir?start=${start}&count=${count}`);
+        return FileInfoAPI._fetchImages(`api/mobile-plus/outdir?start=${start}&count=${count}`);
     }
 
     // 外部URL画像を同一オリジン経由で取得
