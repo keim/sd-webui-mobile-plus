@@ -426,16 +426,6 @@ button.sspp-text-item-edit {
     padding: 0;
     font-size: 0.9rem;
 }
-#sspp-candidate {
-    padding: 0;
-    height: 2rem;
-}
-#sspp-candidate button {
-    padding: 0.3rem 0;
-    font-size: 0.8rem;
-    overflow-x: hidden;
-    height: 2rem;
-}
 
 .sspp-injected #sspp-off-ui, #sspp-on-ui {
     display: none;

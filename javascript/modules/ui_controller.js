@@ -243,13 +243,6 @@ export class UIController {
         }
     }
 
-    // サーバサイドからプロンプト履歴を受け取る
-    getPromptHistory() {
-        const promptHistoryBox = document.getElementById("sspp_prompt_history");
-        if (!promptHistoryBox) return [];
-        return JSON.parse(promptHistoryBox.querySelector("textarea, input").value);
-    }
-
     // 現在のタブ名を取得
     currentTabName() {
         return document.querySelector("#tabs button.selected").textContent.trim().toLowerCase();

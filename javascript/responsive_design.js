@@ -5,7 +5,6 @@ async function insertPanel() {
     await _retireLegacyPWA();
 
     ssppUI.updateSizeLabel();
-    sspp_candOps.updateCandidateButtons("__first__");
 
     // Standalone mode の場合、自動的に CSS Injection を有効にする
     if (_isStandaloneMode()) {
@@ -20,7 +19,6 @@ async function insertPanel() {
 let ssppUI = null;
 let sspp_sizeSelector = null;
 let sspp_textSelector = null;
-let sspp_candOps = null;
 let sspp_wordOps = null;
 let _moduleLoadPromise = null;
 const _moduleCacheKey = `${Date.now()}`;
@@ -48,9 +46,7 @@ async function _initialize() {
     sspp_sizeSelector.initialize();
     sspp_textSelector.initialize();
 
-    ssppUI.addSafeEventListener("textarea", "keyup", () => sspp_candOps.show());
 
-    _initWordDictionary();
     _setupMenuButtons();
     _setupFullscreenRestore();
     _insertInteractiveWidget();
@@ -68,7 +64,6 @@ async function _loadModules() {
         import(cachePath("./modules/ui_controller.js")),
         import(cachePath("./modules/size_selector.js")),
         import(cachePath("./modules/text_selector.js")),
-        import(cachePath("./modules/candidate_operations.js")),
         import(cachePath("./modules/word_operations.js")),
     ]).then(([
             imageModule, 
@@ -76,7 +71,6 @@ async function _loadModules() {
             uiModule, 
             sizeModule, 
             textModule, 
-            candidateModule, 
             wordModule
         ]) => {
             const fileInfoAPI = fileInfoModule.FileInfoAPI;
@@ -84,7 +78,6 @@ async function _loadModules() {
 
             ssppUI = new uiModule.UIController(fileInfoAPI);
             sspp_wordOps = new wordModule.WordOperations(ssppUI);
-            sspp_candOps = new candidateModule.CandidateOperations(ssppUI);
             sspp_sizeSelector = new sizeModule.SizeSelector(ssppUI);
             sspp_textSelector = new textModule.TextSelector(ssppUI);
         }
@@ -95,15 +88,6 @@ async function _loadModules() {
     });
 
     return _moduleLoadPromise;
-}
-
-// 辞書初期化
-function _initWordDictionary() {
-    const historyList = ssppUI.getPromptHistory();
-    sspp_candOps._wordDictionary['__first__'] = {};
-    historyList.reverse().forEach(([url, posi, nega]) => {
-        sspp_candOps.appendWordDictionaryByPrompt(posi)
-    });
 }
 
 // メニューボタンのセットアップ
@@ -172,18 +156,15 @@ function _setupMenuButtons() {
     // [Previous word]
     onclick('sspp-prevword', e => {
         sspp_wordOps.selectPrevWord(panel.classList.contains("word-select"));
-        sspp_candOps.show();
     });
     // [Current word]
     onclick('sspp-currword', e => {
         sspp_wordOps.selectWord(panel.classList.contains("word-select"));
         panel.classList.toggle("word-select");
-        sspp_candOps.show();
     });
     // [Next word]
     onclick('sspp-nextword', e => {
         sspp_wordOps.selectNextWord(panel.classList.contains("word-select"));
-        sspp_candOps.show();
     });
     // [Emphasize]
     onclick('sspp-parentheses', e => {
@@ -201,8 +182,6 @@ function _setupMenuButtons() {
     // [Generate]
     onclick('sspp-generate', e => {
         ssppUI.generate();
-        const textArea = ssppUI.promptArea();
-        if (textArea) sspp_candOps.appendWordDictionaryByPrompt(textArea.value)
     });
 
     // Standalone mode の場合、フルスクリーンボタンを非表示にする
