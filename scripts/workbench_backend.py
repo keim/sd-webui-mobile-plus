@@ -37,7 +37,10 @@ import zlib
 from datetime import datetime, timezone
 
 SDAPI_BASE = "http://127.0.0.1:7860"
-FILES_PREFIX = "/mobileplus/files/"
+# Relative to the workbench page (/mobileplus/), so a
+# subpath deployment (e.g. /sdwebui/mobileplus/) keeps
+# working (keim 2026-12-16).
+FILES_PREFIX = "files/"
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 JOB_TIMEOUT_SECONDS = 300
 

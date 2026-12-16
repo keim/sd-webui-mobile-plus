@@ -106,7 +106,7 @@ def on_ui_tabs():
     
     with gr.Blocks() as interface:
         gr.Markdown("## Mobile Plus")
-        gr.Markdown("[Open the Mobile+ Workbench](/mobileplus/)")
+        gr.Markdown("[Open the Mobile+ Workbench](mobileplus/)")
         gr.HTML(panel_html)
 
         gr.Textbox(
@@ -532,7 +532,7 @@ def on_app_started(demo, app: FastAPI):
     # (/mobileplus/api/<action>).
     @app.get(WORKBENCH_PATH)
     async def workbench_redirect():
-        return RedirectResponse(url=WORKBENCH_PATH + "/")
+        return RedirectResponse(url="mobileplus/")
 
     workbench_dir = _workbench_dir()
     if os.path.isdir(workbench_dir):

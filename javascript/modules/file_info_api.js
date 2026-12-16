@@ -32,6 +32,6 @@ export class FileInfoAPI {
 
     // 外部URL画像を同一オリジン経由で取得
     static fetchProxyImage(url) {
-        return fetch(`/api/mobile-plus/proxy-image?url=${encodeURIComponent(url)}`);
+        return fetch(`api/mobile-plus/proxy-image?url=${encodeURIComponent(url)}`);
     }
 }

@@ -26,10 +26,10 @@ let sspp_candOps = null;
 let sspp_wordOps = null;
 let _moduleLoadPromise = null;
 const _moduleCacheKey = `${Date.now()}`;
-const _faviconIcoPath = "/mobile-plus-favicon.ico";
-const _favicon16Path = "/mobile-plus-favicon-16x16.png";
-const _favicon32Path = "/mobile-plus-favicon-32x32.png";
-const _appleTouchIconPath = "/mobile-plus-icon-192.png";
+const _faviconIcoPath = "mobile-plus-favicon.ico";
+const _favicon16Path = "mobile-plus-favicon-16x16.png";
+const _favicon32Path = "mobile-plus-favicon-32x32.png";
+const _appleTouchIconPath = "mobile-plus-icon-192.png";
 let _panelVisibilityHandlersRegistered = false;
 let _clientWidthThreshold = 768;
 
