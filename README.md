@@ -45,7 +45,7 @@ git clone https://github.com/keim/sd-webui-mobile-plus
 
 ### 1. モバイルUIの有効化
 
-- 画面幅 768px 以下で「InjectCSS」ボタンと「InjectCSS & FullScreen」ボタンが画面下部に表示されます。
+- 画面幅 768px 以下で「InjectCSS」ボタンと「new interface!」リンクが画面下部に表示されます。
 - PWA の条件を満たす環境では、同じパネルに「Install App」ボタンが表示されます。
 - ボタンクリックで操作パネルが出現します。
 

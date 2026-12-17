@@ -12,7 +12,6 @@ An extension that optimizes AUTOMATIC1111 Stable Diffusion WebUI for mobile devi
 - Simple text snippet functionality: register frequently used strings and insert/remove with one click
 - Word-level cursor movement, range selection, wrapping phrases in parentheses, emphasis rate adjustments
 - Calculates optimal image dimensions from base pixel size, block size, and aspect ratio
-- Fullscreen mode support to maximize screen usage (experimental)
 - Auto-save/restore of key parameters for mobile browsers with unstable sessions
 - Installability as a Progressive Web App for the whole WebUI on Android Chrome with localhost/secure-context access
 - Additional tweaks: software keyboard suppression, workarounds for OS file picker restrictions, etc.
@@ -45,7 +44,7 @@ Restart WebUI after installation.
 
 ### 1. Enable Mobile UI
 
-- When viewport width is 768px or less, "InjectCSS" and "InjectCSS & FullScreen" buttons appear at the bottom of the screen.
+- When viewport width is 768px or less, an "InjectCSS" button and a "new interface!" link appear at the bottom of the screen.
 - When PWA prerequisites are met, an `Install App` button is also shown in the same panel.
 - Click either button to open the control panel.
 
