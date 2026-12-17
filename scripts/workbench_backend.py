@@ -185,6 +185,14 @@ def _init_db():
                     " INTEGER NOT NULL DEFAULT 30")
         conn.commit()
         job_cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)")]
+        # Four prompt kinds (keim 2026-12-17): prompt = positive
+        # actually sent, negative_prompt = composed negative
+        # actually sent, generation_prompt = raw text-pane input,
+        # extra_negative_prompt = raw extra negative.
+        for col in ("generation_prompt", "extra_negative_prompt"):
+            if col not in job_cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
+        conn.commit()
         if "resize_mode" not in job_cols:
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN resize_mode INTEGER")
@@ -516,6 +524,10 @@ def _job_view(row):
         "model": row["model"],
         "prompt": row["prompt"],
         "negativePrompt": row["negative_prompt"],
+        "generationPrompt": row["generation_prompt"]
+        if "generation_prompt" in row.keys() else None,
+        "extraNegativePrompt": row["extra_negative_prompt"]
+        if "extra_negative_prompt" in row.keys() else None,
         "width": row["width"],
         "height": row["height"],
         "seedMode": row["seed_mode"],
@@ -1093,6 +1105,8 @@ def _params_snapshot(row, edited=False, has_mask=False):
     return {
         "prompt": _g("prompt"),
         "negativePrompt": _g("negative_prompt"),
+        "generationPrompt": _g("generation_prompt"),
+        "extraNegativePrompt": _g("extra_negative_prompt"),
         "model": _g("model"),
         "steps": _g("steps"),
         "cfg": _g("cfg"),
@@ -1667,16 +1681,19 @@ def _act_create_job(args):
         try:
             cur = conn.execute(
                 "INSERT INTO jobs (kind, status, phase, phase_updated_at, "
-                "model, prompt, negative_prompt, width, "
+                "model, prompt, negative_prompt, generation_prompt, "
+                "extra_negative_prompt, width, "
                 "height, seed_mode, seed_input, steps, cfg, sampler, "
                 "scheduler, mode, denoising_strength, resize_mode, created_at, "
                 "updated_at) VALUES ('generate', 'running', "
-                "'agent_starting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "'agent_starting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
                 "?, ?, ?, ?)",
                 (
                     now,
                     args.get("model"), args.get("prompt"),
                     args.get("negativePrompt"),
+                    args.get("generationPrompt"),
+                    args.get("extraNegativePrompt"),
                     args.get("width"), args.get("height"),
                     args.get("seedMode"), args.get("seed"),
                     args.get("steps"), args.get("cfg"),
@@ -1718,7 +1735,7 @@ def _act_create_job(args):
             conn.close()
 
     try:
-        _learn_from_prompt(args.get("prompt") or "")
+        _learn_from_prompt(args.get("generationPrompt") or args.get("prompt") or "")
     except Exception:  # noqa: BLE001 - learning must not block generation
         pass
 
@@ -1888,18 +1905,21 @@ def _act_create_edited_job(args):
 
             cur = conn.execute(
                 "INSERT INTO jobs (kind, status, phase, phase_updated_at, "
-                "model, prompt, negative_prompt, width, "
+                "model, prompt, negative_prompt, generation_prompt, "
+                "extra_negative_prompt, width, "
                 "height, seed_mode, seed_input, steps, cfg, sampler, "
                 "scheduler, mode, denoising_strength, resize_mode, "
                 "lora_hashes, created_at, "
                 "updated_at) VALUES ('generate', 'running', "
-                "'saving', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "'saving', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
                 "?, ?, ?, ?, ?)",
                 (
                     now,
                     _inh("model"),
                     _inh("prompt"),
                     _inh("negative_prompt", "negativePrompt"),
+                    _inh("generation_prompt", "generationPrompt"),
+                    _inh("extra_negative_prompt", "extraNegativePrompt"),
                     width, height,
                     src_job["seed_mode"] if src_job else None,
                     src_job["seed_input"] if src_job else None,
@@ -2119,6 +2139,8 @@ def _act_list_saved_images(args):
                 "createdAt": row["created_at"],
                 "prompt": snap.get("prompt"),
                 "negativePrompt": snap.get("negativePrompt"),
+                "generationPrompt": snap.get("generationPrompt"),
+                "extraNegativePrompt": snap.get("extraNegativePrompt"),
                 "model": snap.get("model"),
                 "mode": snap.get("mode"),
                 "edited": bool(snap.get("edited")),
