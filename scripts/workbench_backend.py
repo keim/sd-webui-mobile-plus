@@ -178,6 +178,10 @@ def _init_db():
         # columns to an existing table).
         ws_cols = [r[1] for r in
                    conn.execute("PRAGMA table_info(workspace_state)")]
+        if "civitai_api_key" not in ws_cols:
+            conn.execute(
+                "ALTER TABLE workspace_state ADD COLUMN"
+                " civitai_api_key TEXT")
         for col in ("downloaded_retention_days", "trash_retention_days"):
             if col not in ws_cols:
                 conn.execute(
@@ -2827,6 +2831,176 @@ def _cleanup_downloaded():
           f"removed {removed} expired at startup")
 
 
+# --- Model files (keim 2026-12-18): list / delete checkpoint
+# and LoRA files, and import from a Civitai model URL. The
+# Civitai API key the user enters in the settings pane is
+# stored in workspace_state and never returned to the client
+# (only whether one is set). ---
+
+_MODEL_DIRS = {
+    "checkpoint": ("models", "Stable-diffusion"),
+    "lora": ("models", "Lora"),
+}
+_MODEL_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin",
+               ".gguf")
+
+
+def _model_dir(kind):
+    parts = _MODEL_DIRS.get(kind)
+    if not parts:
+        return None
+    forge_root = os.path.dirname(os.path.dirname(_STATE["root"]))
+    return os.path.join(forge_root, *parts)
+
+
+def _civitai_api_key():
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT civitai_api_key FROM workspace_state"
+            " WHERE id = 1").fetchone()
+        return (row["civitai_api_key"] or "") if row else ""
+    finally:
+        conn.close()
+
+
+def _act_list_model_files(args):
+    out = {}
+    for kind in ("checkpoint", "lora"):
+        base = _model_dir(kind)
+        items = []
+        if base and os.path.isdir(base):
+            for dirpath, _dirs, files in os.walk(base):
+                for name in files:
+                    if not name.lower().endswith(_MODEL_EXTS):
+                        continue
+                    full = os.path.join(dirpath, name)
+                    try:
+                        size = os.path.getsize(full)
+                    except OSError:
+                        continue
+                    items.append({
+                        "name": os.path.relpath(full, base),
+                        "size": size,
+                    })
+        items.sort(key=lambda it: it["name"].lower())
+        out["checkpoints" if kind == "checkpoint" else "loras"] = items
+    out["hasApiKey"] = bool(_civitai_api_key())
+    return out
+
+
+def _act_delete_model_file(args):
+    kind = args.get("kind")
+    name = args.get("name") or ""
+    base = _model_dir(kind)
+    if not base or not name:
+        return {"ok": False, "error": "対象が不正です。"}
+    full = os.path.realpath(os.path.join(base, name))
+    if not full.startswith(os.path.realpath(base) + os.sep):
+        return {"ok": False, "error": "対象が不正です。"}
+    if not os.path.isfile(full):
+        return {"ok": False, "error": "ファイルが見つかりません。"}
+    os.remove(full)
+    return {"ok": True, "error": None}
+
+
+def _act_set_civitai_api_key(args):
+    key = (args.get("apiKey") or "").strip()
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO workspace_state (id) VALUES (1)")
+            conn.execute(
+                "UPDATE workspace_state SET civitai_api_key = ?"
+                " WHERE id = 1", (key or None,))
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "hasApiKey": bool(key)}
+
+
+def _act_import_civitai(args):
+    import urllib.request
+    url = (args.get("url") or "").strip()
+    m = re.search(r"civitai\.com/models/(\d+)", url)
+    mv = re.search(r"[?&]modelVersionId=(\d+)", url)
+    dl = re.search(r"civitai\.com/api/download/models/(\d+)", url)
+    key = _civitai_api_key()
+    headers = {"User-Agent": "Mozilla/5.0 (MobilePlus)"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    def fetch_json(api_url):
+        req = urllib.request.Request(api_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # Always the latest version for now (keim 2026-12-18;
+        # version selection may be added later), even when the
+        # pasted URL names a specific modelVersionId.
+        model_id = m.group(1) if m else None
+        if not model_id and dl:
+            version = fetch_json(
+                "https://civitai.com/api/v1/model-versions/"
+                f"{dl.group(1)}")
+            model_id = version.get("modelId")
+        if model_id:
+            model = fetch_json(
+                f"https://civitai.com/api/v1/models/{model_id}")
+            model_type = model.get("type")
+            versions = model.get("modelVersions") or []
+            if not versions:
+                return {"ok": False,
+                        "error": "バージョンが見つかりません。"}
+            version = versions[0]
+        else:
+            return {"ok": False,
+                    "error": "Civitai のモデルURLを貼ってください。"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Civitai API エラー: {exc}"}
+    kind = {"Checkpoint": "checkpoint", "LORA": "lora",
+            "LoCon": "lora", "DoRA": "lora"}.get(model_type or "")
+    if not kind:
+        return {"ok": False,
+                "error": f"未対応のモデル種別です: {model_type}"}
+    files = version.get("files") or []
+    chosen = next((f for f in files if f.get("primary")), None) \
+        or next((f for f in files
+                 if (f.get("name") or "").endswith(".safetensors")),
+                None) or (files[0] if files else None)
+    if not chosen or not chosen.get("downloadUrl"):
+        return {"ok": False, "error": "ダウンロード可能なファイルがありません。"}
+    name = os.path.basename(chosen.get("name") or "model.safetensors")
+    base = _model_dir(kind)
+    os.makedirs(base, exist_ok=True)
+    dest = os.path.join(base, name)
+    if os.path.exists(dest):
+        return {"ok": False, "error": f"既に存在します: {name}"}
+    part = dest + ".part"
+    try:
+        req = urllib.request.Request(
+            chosen["downloadUrl"], headers=headers)
+        with urllib.request.urlopen(req, timeout=120) as resp, \
+                open(part, "wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        os.rename(part, dest)
+    except Exception as exc:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        return {"ok": False, "error": f"ダウンロード失敗: {exc}"}
+    return {"ok": True, "error": None, "kind": kind, "name": name,
+            "size": os.path.getsize(dest)}
+
+
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -2860,6 +3034,10 @@ ACTIONS = {
     "restoreTrash": _act_restore_trash,
     "deleteTrash": _act_delete_trash,
     "setRetention": _act_set_retention,
+    "listModelFiles": _act_list_model_files,
+    "deleteModelFile": _act_delete_model_file,
+    "setCivitaiApiKey": _act_set_civitai_api_key,
+    "importCivitai": _act_import_civitai,
 }
 
 
