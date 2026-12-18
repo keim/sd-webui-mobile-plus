@@ -2872,6 +2872,21 @@ def _act_list_model_files(args):
         if base and os.path.isdir(base):
             for dirpath, _dirs, files in os.walk(base):
                 for name in files:
+                    # Sweep stale .part leftovers (a download
+                    # interrupted by a WebUI restart); active
+                    # downloads keep theirs.
+                    if name.endswith(".part"):
+                        stem = name[: -len(".part")]
+                        with _DOWNLOADS_LOCK:
+                            active = stem in _DOWNLOADS and \
+                                _DOWNLOADS[stem]["status"] == \
+                                "downloading"
+                        if not active:
+                            try:
+                                os.remove(os.path.join(dirpath, name))
+                            except OSError:
+                                pass
+                        continue
                     if not name.lower().endswith(_MODEL_EXTS):
                         continue
                     full = os.path.join(dirpath, name)
