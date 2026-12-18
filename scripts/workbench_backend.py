@@ -2886,6 +2886,11 @@ def _act_list_model_files(args):
         items.sort(key=lambda it: it["name"].lower())
         out["checkpoints" if kind == "checkpoint" else "loras"] = items
     out["hasApiKey"] = bool(_civitai_api_key())
+    with _DOWNLOADS_LOCK:
+        out["downloads"] = [dict(d) for d in _DOWNLOADS.values()]
+        for name in [n for n, d in _DOWNLOADS.items()
+                     if d["status"] != "downloading"]:
+            del _DOWNLOADS[name]
     return out
 
 
@@ -2920,86 +2925,152 @@ def _act_set_civitai_api_key(args):
     return {"ok": True, "hasApiKey": bool(key)}
 
 
-def _act_import_civitai(args):
-    import urllib.request
-    url = (args.get("url") or "").strip()
-    m = re.search(r"civitai\.com/models/(\d+)", url)
-    mv = re.search(r"[?&]modelVersionId=(\d+)", url)
-    dl = re.search(r"civitai\.com/api/download/models/(\d+)", url)
-    key = _civitai_api_key()
+_DOWNLOADS = {}
+_DOWNLOADS_LOCK = threading.Lock()
+
+
+def _civitai_headers():
     headers = {"User-Agent": "Mozilla/5.0 (MobilePlus)"}
+    key = _civitai_api_key()
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    return headers
 
-    def fetch_json(api_url):
-        req = urllib.request.Request(api_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read().decode("utf-8"))
 
-    try:
-        # Always the latest version for now (keim 2026-12-18;
-        # version selection may be added later), even when the
-        # pasted URL names a specific modelVersionId.
-        model_id = m.group(1) if m else None
-        if not model_id and dl:
-            version = fetch_json(
-                "https://civitai.com/api/v1/model-versions/"
-                f"{dl.group(1)}")
-            model_id = version.get("modelId")
-        if model_id:
-            model = fetch_json(
-                f"https://civitai.com/api/v1/models/{model_id}")
-            model_type = model.get("type")
-            versions = model.get("modelVersions") or []
-            if not versions:
-                return {"ok": False,
-                        "error": "バージョンが見つかりません。"}
-            version = versions[0]
-        else:
-            return {"ok": False,
-                    "error": "Civitai のモデルURLを貼ってください。"}
-    except Exception as exc:
-        return {"ok": False, "error": f"Civitai API エラー: {exc}"}
-    kind = {"Checkpoint": "checkpoint", "LORA": "lora",
+def _civitai_fetch_json(api_url):
+    import urllib.request
+    req = urllib.request.Request(api_url,
+                                 headers=_civitai_headers())
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _civitai_kind(model_type):
+    return {"Checkpoint": "checkpoint", "LORA": "lora",
             "LoCon": "lora", "DoRA": "lora"}.get(model_type or "")
-    if not kind:
-        return {"ok": False,
-                "error": f"未対応のモデル種別です: {model_type}"}
+
+
+def _civitai_chosen_file(version):
     files = version.get("files") or []
-    chosen = next((f for f in files if f.get("primary")), None) \
+    return next((f for f in files if f.get("primary")), None) \
         or next((f for f in files
                  if (f.get("name") or "").endswith(".safetensors")),
                 None) or (files[0] if files else None)
-    if not chosen or not chosen.get("downloadUrl"):
-        return {"ok": False, "error": "ダウンロード可能なファイルがありません。"}
-    name = os.path.basename(chosen.get("name") or "model.safetensors")
+
+
+def _act_civitai_versions(args):
+    url = (args.get("url") or "").strip()
+    m = re.search(r"civitai\.com/models/(\d+)", url)
+    dl = re.search(r"civitai\.com/api/download/models/(\d+)", url)
+    try:
+        model_id = m.group(1) if m else None
+        if not model_id and dl:
+            version = _civitai_fetch_json(
+                "https://civitai.com/api/v1/model-versions/"
+                f"{dl.group(1)}")
+            model_id = version.get("modelId")
+        if not model_id:
+            return {"ok": False,
+                    "error": "Civitai のモデルURLを貼ってください。"}
+        model = _civitai_fetch_json(
+            f"https://civitai.com/api/v1/models/{model_id}")
+    except Exception as exc:
+        return {"ok": False, "error": f"Civitai API エラー: {exc}"}
+    kind = _civitai_kind(model.get("type"))
+    if not kind:
+        return {"ok": False,
+                "error": f"未対応のモデル種別です: {model.get('type')}"}
+    versions = []
+    for version in model.get("modelVersions") or []:
+        chosen = _civitai_chosen_file(version)
+        if not chosen or not chosen.get("downloadUrl"):
+            continue
+        versions.append({
+            "id": version.get("id"),
+            "name": version.get("name") or "",
+            "createdAt": version.get("createdAt") or "",
+            "fileName": os.path.basename(
+                chosen.get("name") or "model.safetensors"),
+            "sizeKB": chosen.get("sizeKB") or 0,
+        })
+    if not versions:
+        return {"ok": False,
+                "error": "ダウンロード可能なバージョンがありません。"}
+    return {"ok": True, "error": None,
+            "modelName": model.get("name") or "",
+            "kind": kind, "versions": versions}
+
+
+def _download_thread(kind, name, download_url, total):
+    import urllib.request
     base = _model_dir(kind)
     os.makedirs(base, exist_ok=True)
     dest = os.path.join(base, name)
-    if os.path.exists(dest):
-        return {"ok": False, "error": f"既に存在します: {name}"}
     part = dest + ".part"
+    entry = _DOWNLOADS[name]
     try:
         req = urllib.request.Request(
-            chosen["downloadUrl"], headers=headers)
+            download_url, headers=_civitai_headers())
         with urllib.request.urlopen(req, timeout=120) as resp, \
                 open(part, "wb") as fh:
+            length = resp.headers.get("Content-Length")
+            if length:
+                entry["total"] = int(length)
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
                 fh.write(chunk)
+                entry["downloaded"] += len(chunk)
         os.rename(part, dest)
+        entry["status"] = "done"
+        entry["downloaded"] = entry["total"] or entry["downloaded"]
     except Exception as exc:
         try:
             os.remove(part)
         except OSError:
             pass
-        return {"ok": False, "error": f"ダウンロード失敗: {exc}"}
-    return {"ok": True, "error": None, "kind": kind, "name": name,
-            "size": os.path.getsize(dest)}
+        entry["status"] = "error"
+        entry["error"] = f"ダウンロード失敗: {exc}"
 
 
+def _act_start_civitai_import(args):
+    version_id = args.get("versionId")
+    if not version_id:
+        return {"ok": False, "error": "バージョンが指定されていません。"}
+    try:
+        version = _civitai_fetch_json(
+            "https://civitai.com/api/v1/model-versions/"
+            f"{version_id}")
+    except Exception as exc:
+        return {"ok": False, "error": f"Civitai API エラー: {exc}"}
+    kind = _civitai_kind((version.get("model") or {}).get("type"))
+    if not kind:
+        return {"ok": False, "error": "未対応のモデル種別です。"}
+    chosen = _civitai_chosen_file(version)
+    if not chosen or not chosen.get("downloadUrl"):
+        return {"ok": False,
+                "error": "ダウンロード可能なファイルがありません。"}
+    name = os.path.basename(chosen.get("name") or "model.safetensors")
+    dest = os.path.join(_model_dir(kind), name)
+    if os.path.exists(dest):
+        return {"ok": False, "error": f"既に存在します: {name}"}
+    with _DOWNLOADS_LOCK:
+        if name in _DOWNLOADS and \
+                _DOWNLOADS[name]["status"] == "downloading":
+            return {"ok": False,
+                    "error": f"ダウンロード中です: {name}"}
+        _DOWNLOADS[name] = {
+            "kind": kind, "name": name, "downloaded": 0,
+            "total": int((chosen.get("sizeKB") or 0) * 1024),
+            "status": "downloading", "error": None,
+        }
+    threading.Thread(
+        target=_download_thread,
+        args=(kind, name, chosen["downloadUrl"],
+              _DOWNLOADS[name]["total"]),
+        daemon=True).start()
+    return {"ok": True, "error": None, "kind": kind, "name": name}
 
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
@@ -3037,7 +3108,8 @@ ACTIONS = {
     "listModelFiles": _act_list_model_files,
     "deleteModelFile": _act_delete_model_file,
     "setCivitaiApiKey": _act_set_civitai_api_key,
-    "importCivitai": _act_import_civitai,
+    "civitaiVersions": _act_civitai_versions,
+    "startCivitaiImport": _act_start_civitai_import,
 }
 
 
