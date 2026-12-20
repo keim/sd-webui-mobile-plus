@@ -147,7 +147,8 @@ def _init_db():
               settings TEXT NOT NULL DEFAULT '',
               prompt TEXT NOT NULL DEFAULT '',
               downloaded_retention_days INTEGER NOT NULL DEFAULT 30,
-              trash_retention_days INTEGER NOT NULL DEFAULT 30
+              trash_retention_days INTEGER NOT NULL DEFAULT 30,
+              prompt_history_cap INTEGER NOT NULL DEFAULT 200
             );
             CREATE TABLE IF NOT EXISTS word_dictionary (
               id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -168,6 +169,13 @@ def _init_db():
               prompt TEXT,
               payload TEXT NOT NULL,
               deleted_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS prompt_history (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              prompt TEXT NOT NULL,
+              thumb_key TEXT,
+              job_id INTEGER,
+              created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS generation_stats (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -192,6 +200,10 @@ def _init_db():
                 conn.execute(
                     f"ALTER TABLE workspace_state ADD COLUMN {col}"
                     " INTEGER NOT NULL DEFAULT 30")
+        if "prompt_history_cap" not in ws_cols:
+            conn.execute(
+                "ALTER TABLE workspace_state ADD COLUMN"
+                " prompt_history_cap INTEGER NOT NULL DEFAULT 200")
         conn.commit()
         job_cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)")]
         # Four prompt kinds (keim 2026-12-17): prompt = positive
@@ -746,6 +758,10 @@ def _run_generation(job_id, payload):
             display_key = f"jobs/{job_id}.display.jpg"
             _write_file(display_key, display)
         _write_thumb(image_key, png_bytes)
+        try:
+            _attach_prompt_history_thumb(job_id, png_bytes)
+        except Exception:  # noqa: BLE001 - history is best-effort
+            pass
 
         result_seed = None
         lora_hashes = None
@@ -1236,6 +1252,146 @@ def _act_set_retention(args):
             "downloadedDays": downloaded, "trashDays": trash}
 
 
+# --- Generation prompt history (keim 2026-12-20) -------------------
+# Recorded at generation start (the same timing as word
+# prediction learning) when the generation prompt differs
+# from the latest entry. Only the prompt and a thumbnail
+# copy are kept — no template / positive / negative. The
+# thumbnail is a real file under files/prompt-history/,
+# copied at completion so deleting the job keeps the
+# history entry intact. Cap is a workspace_state setting
+# (default 200); overflow deletes oldest row + file.
+
+def _prompt_history_cap():
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT prompt_history_cap FROM workspace_state"
+            " WHERE id = 1").fetchone()
+        if not row:
+            return 200
+        return row["prompt_history_cap"] or 200
+    finally:
+        conn.close()
+
+
+def _trim_prompt_history(conn):
+    cap = _prompt_history_cap()
+    rows = conn.execute(
+        "SELECT id, thumb_key FROM prompt_history"
+        " ORDER BY id DESC LIMIT -1 OFFSET ?", (cap,)).fetchall()
+    for r in rows:
+        _delete_file(r["thumb_key"])
+        conn.execute(
+            "DELETE FROM prompt_history WHERE id = ?", (r["id"],))
+    return len(rows)
+
+
+def _record_prompt_history(job_id, prompt):
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            latest = conn.execute(
+                "SELECT prompt FROM prompt_history"
+                " ORDER BY id DESC LIMIT 1").fetchone()
+            if latest and latest["prompt"] == prompt:
+                return
+            conn.execute(
+                "INSERT INTO prompt_history"
+                " (prompt, thumb_key, job_id, created_at)"
+                " VALUES (?, NULL, ?, ?)",
+                (prompt, job_id, _now_iso()))
+            _trim_prompt_history(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _attach_prompt_history_thumb(job_id, png_bytes):
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            row = conn.execute(
+                "SELECT id FROM prompt_history"
+                " WHERE job_id = ? AND thumb_key IS NULL"
+                " ORDER BY id DESC LIMIT 1", (job_id,)).fetchone()
+            if not row:
+                return
+            thumb = _make_display_jpeg(png_bytes, max_px=128, quality=80)
+            if not thumb:
+                return
+            key = f"prompt-history/{row['id']}.thumb.jpg"
+            _write_file(key, thumb)
+            conn.execute(
+                "UPDATE prompt_history SET thumb_key = ? WHERE id = ?",
+                (key, row["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _act_list_prompt_history(args):
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM prompt_history ORDER BY id DESC").fetchall()
+        return {"items": [{
+            "id": r["id"],
+            "prompt": r["prompt"],
+            "thumbUrl": _file_url(r["thumb_key"]),
+            "createdAt": r["created_at"],
+        } for r in rows]}
+    finally:
+        conn.close()
+
+
+def _act_delete_prompt_history(args):
+    deleted = 0
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            for item_id in args.get("ids") or []:
+                row = conn.execute(
+                    "SELECT thumb_key FROM prompt_history WHERE id = ?",
+                    (int(item_id),)).fetchone()
+                if not row:
+                    continue
+                _delete_file(row["thumb_key"])
+                conn.execute(
+                    "DELETE FROM prompt_history WHERE id = ?",
+                    (int(item_id),))
+                deleted += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "deleted": deleted}
+
+
+def _act_set_prompt_history_cap(args):
+    raw = args.get("cap")
+    if (not isinstance(raw, int) or isinstance(raw, bool)
+            or raw < 1 or raw > 100000):
+        return {"ok": False,
+                "error": "プロンプト履歴の上限は 1 以上の整数（件）で指定してください。"}
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO workspace_state (id) VALUES (1)")
+            conn.execute(
+                "UPDATE workspace_state SET prompt_history_cap = ?"
+                " WHERE id = 1", (raw,))
+            conn.commit()
+            _trim_prompt_history(conn)
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "error": None, "cap": _prompt_history_cap()}
+
+
 def _act_get_workspace_state(args):
     conn = _db()
     try:
@@ -1244,16 +1400,19 @@ def _act_get_workspace_state(args):
         ).fetchone()
         downloaded_days, trash_days = _retention_days()
         auto_deleted = dict(_AUTO_DELETED)
+        prompt_history_cap = _prompt_history_cap()
         if not row:
             return {"settings": "", "prompt": "",
                     "saveIndex": _stored_save_index(),
                     "downloadedRetentionDays": downloaded_days,
                     "trashRetentionDays": trash_days,
+                    "promptHistoryCap": prompt_history_cap,
                     "autoDeleted": auto_deleted}
         return {"settings": row["settings"], "prompt": row["prompt"],
                 "saveIndex": _stored_save_index(),
                 "downloadedRetentionDays": downloaded_days,
                 "trashRetentionDays": trash_days,
+                "promptHistoryCap": prompt_history_cap,
                 "autoDeleted": auto_deleted}
     finally:
         conn.close()
@@ -1758,6 +1917,11 @@ def _act_create_job(args):
     try:
         _learn_from_prompt(args.get("generationPrompt") or args.get("prompt") or "")
     except Exception:  # noqa: BLE001 - learning must not block generation
+        pass
+    try:
+        _record_prompt_history(
+            job_id, args.get("generationPrompt") or args.get("prompt") or "")
+    except Exception:  # noqa: BLE001 - history must not block generation
         pass
 
     _start_generation(job_id, payload)
@@ -3139,6 +3303,9 @@ ACTIONS = {
     "deleteTrash": _act_delete_trash,
     "setRetention": _act_set_retention,
     "ackAutoDeleted": _act_ack_auto_deleted,
+    "listPromptHistory": _act_list_prompt_history,
+    "deletePromptHistory": _act_delete_prompt_history,
+    "setPromptHistoryCap": _act_set_prompt_history_cap,
     "listModelFiles": _act_list_model_files,
     "deleteModelFile": _act_delete_model_file,
     "setCivitaiApiKey": _act_set_civitai_api_key,
