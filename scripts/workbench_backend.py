@@ -58,6 +58,11 @@ os.environ.setdefault("U2NET_HOME", os.path.realpath(os.path.join(
     "..", "..", "..", "models", "u2net")))
 
 _STATE = {"root": None, "data_dir": None, "db_path": None}
+# Startup auto-delete counts (keim 2026-12-20): the retention
+# sweeps record how many downloaded-history / trash items they
+# removed; getWorkspaceState reports them once at client
+# startup and ackAutoDeleted clears them after the popup.
+_AUTO_DELETED = {"downloaded": 0, "trash": 0}
 _DB_LOCK = threading.RLock()
 _THREADS = {}
 _THREADS_LOCK = threading.Lock()
@@ -1238,17 +1243,28 @@ def _act_get_workspace_state(args):
             "SELECT settings, prompt FROM workspace_state WHERE id = 1"
         ).fetchone()
         downloaded_days, trash_days = _retention_days()
+        auto_deleted = dict(_AUTO_DELETED)
         if not row:
             return {"settings": "", "prompt": "",
                     "saveIndex": _stored_save_index(),
                     "downloadedRetentionDays": downloaded_days,
-                    "trashRetentionDays": trash_days}
+                    "trashRetentionDays": trash_days,
+                    "autoDeleted": auto_deleted}
         return {"settings": row["settings"], "prompt": row["prompt"],
                 "saveIndex": _stored_save_index(),
                 "downloadedRetentionDays": downloaded_days,
-                "trashRetentionDays": trash_days}
+                "trashRetentionDays": trash_days,
+                "autoDeleted": auto_deleted}
     finally:
         conn.close()
+
+
+def _act_ack_auto_deleted(args):
+    """The client showed the startup auto-delete popup;
+    clear the counts so it does not reappear on reload."""
+    _AUTO_DELETED["downloaded"] = 0
+    _AUTO_DELETED["trash"] = 0
+    return {"ok": True}
 
 
 def _act_set_save_index(args):
@@ -1601,6 +1617,7 @@ def _cleanup_trash():
             conn.commit()
         finally:
             conn.close()
+    _AUTO_DELETED["trash"] = removed
     if removed:
         print(f"[Mobile+] Trash: removed {removed} expired at startup")
 
@@ -2826,6 +2843,7 @@ def _cleanup_downloaded():
                         pass
                     continue
             total += 1
+    _AUTO_DELETED["downloaded"] = removed
     print("[Mobile+] Downloaded storage: "
           f"{total} files in downloaded/, "
           f"removed {removed} expired at startup")
@@ -3120,6 +3138,7 @@ ACTIONS = {
     "restoreTrash": _act_restore_trash,
     "deleteTrash": _act_delete_trash,
     "setRetention": _act_set_retention,
+    "ackAutoDeleted": _act_ack_auto_deleted,
     "listModelFiles": _act_list_model_files,
     "deleteModelFile": _act_delete_model_file,
     "setCivitaiApiKey": _act_set_civitai_api_key,
