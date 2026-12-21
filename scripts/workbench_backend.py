@@ -1,6 +1,6 @@
 """Workbench actions backend for the Mobile+ extension.
 
-Implements the workbench action contract (27 client-facing
+Implements the workbench action contract (45 client-facing
 actions) directly inside Forge's FastAPI app:
 
   POST /mobileplus/api/<action>   the action's args as the JSON body
@@ -27,6 +27,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -176,6 +177,11 @@ def _init_db():
               thumb_key TEXT,
               job_id INTEGER,
               created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS manga_documents (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL DEFAULT '',
+              updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS generation_stats (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3269,6 +3275,357 @@ def _act_start_civitai_import(args):
         daemon=True).start()
     return {"ok": True, "error": None, "kind": kind, "name": name}
 
+# --- Manga documents (phase 4, keim 2026-12-21) -------------------
+# The browser-local copy is the working truth; the server folder
+# is a snapshot written only on explicit save. Layout:
+#   files/manga/<docId>/struct.json
+#   files/manga/<docId>/<panelId>/layer-<layerId>.<ext>
+#   files/manga/<docId>/_page/layer-<layerId>.<ext>   (pageLayers)
+# struct.json image references are bare relative file names.
+# Server-reference layers (affine placement of a generated /
+# uploaded / saved original) are materialized by a server-side
+# copy here — no upload; only locally pixel-edited layers carry
+# uploaded bytes. sourceRef provenance stays in struct.json.
+
+_MANGA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_MANGA_FILE_RE = re.compile(
+    r"^layer-[A-Za-z0-9][A-Za-z0-9_-]*\.(png|jpg|jpeg|webp)$")
+
+
+def _manga_root():
+    return os.path.join(_STATE["data_dir"], "files", "manga")
+
+
+def _manga_doc_dir(doc_id):
+    if not isinstance(doc_id, str) or not _MANGA_ID_RE.match(doc_id):
+        return None
+    return os.path.join(_manga_root(), doc_id)
+
+
+def _atomic_write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _manga_original_path(conn, ref):
+    """Filesystem path of a server-reference original, or None."""
+    if not isinstance(ref, dict):
+        return None
+    table = {"job": "jobs", "upload": "upload_images",
+             "saved": "saved_images"}.get(ref.get("kind"))
+    if not table:
+        return None
+    try:
+        row = conn.execute(
+            f"SELECT image_key FROM {table} WHERE id = ?",
+            (int(ref.get("id")),)).fetchone()
+    except (TypeError, ValueError):
+        return None
+    if not row or not row["image_key"]:
+        return None
+    path = _file_path(row["image_key"])
+    return path if path and os.path.isfile(path) else None
+
+
+def _manga_layers(doc):
+    """Yield (group_id, layer) for every layer in the document;
+    pageLayers use the "_page" group folder."""
+    for page in doc.get("pages") or []:
+        if not isinstance(page, dict):
+            continue
+        for panel in page.get("panels") or []:
+            if not isinstance(panel, dict):
+                continue
+            for layer in panel.get("layers") or []:
+                if isinstance(layer, dict):
+                    yield panel.get("id"), layer
+        for layer in page.get("pageLayers") or []:
+            if isinstance(layer, dict):
+                yield "_page", layer
+
+
+def _act_save_manga_document(args):
+    doc = args.get("document")
+    if not isinstance(doc, dict):
+        return {"ok": False, "error": "ドキュメントが不正です。"}
+    doc_id = doc.get("id")
+    doc_dir = _manga_doc_dir(doc_id)
+    if not doc_dir:
+        return {"ok": False, "error": "ドキュメントIDが不正です。"}
+    # Uploaded bytes keyed by (group, layer): dirty local assets
+    # plus fallback blobs for vanished originals.
+    uploads = {}
+    for item in args.get("assets") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            data = base64.b64decode(item.get("dataBase64") or "",
+                                    validate=True)
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "error": "資産データが不正です。"}
+        if len(data) > MAX_IMAGE_BYTES:
+            return {"ok": False, "error": "資産が大きすぎます。"}
+        uploads[(item.get("panelId"), item.get("layerId"))] = data
+    composites = {}
+    for item in args.get("composites") or []:
+        if isinstance(item, dict) and item.get("dataBase64"):
+            try:
+                composites[item.get("panelId")] = base64.b64decode(
+                    item["dataBase64"], validate=True)
+            except Exception:  # noqa: BLE001
+                pass
+    struct = json.loads(json.dumps(doc))
+    referenced = {}  # group -> set of file names kept
+    copied, uploaded, missing = [], [], []
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            # First pass: resolve every image layer to a relative
+            # file, collecting what must be copied / uploaded.
+            plan = []  # (dest_path, source_path|None, bytes|None)
+            # Every panel group folder survives the orphan sweep
+            # even with no image layers (its composite cache may
+            # live there); composite.png itself is always kept.
+            for page in struct.get("pages") or []:
+                if not isinstance(page, dict):
+                    continue
+                for panel in page.get("panels") or []:
+                    pid = (panel or {}).get("id")
+                    if isinstance(pid, str) and _MANGA_ID_RE.match(pid):
+                        referenced.setdefault(pid, set())
+                if page.get("pageLayers"):
+                    referenced.setdefault("_page", set())
+            for group, layer in _manga_layers(struct):
+                if layer.get("kind") != "image":
+                    continue
+                layer_id = layer.get("id")
+                if (not isinstance(group, str)
+                        or (group != "_page"
+                            and not _MANGA_ID_RE.match(group))
+                        or not isinstance(layer_id, str)
+                        or not _MANGA_ID_RE.match(layer_id)):
+                    return {"ok": False,
+                            "error": "コマ／レイヤーIDが不正です。"}
+                source = layer.get("source") or {}
+                stype = source.get("type")
+                blob = uploads.get((group, layer_id))
+                if stype == "server":
+                    ref = source.get("ref")
+                    original = _manga_original_path(conn, ref)
+                    if original:
+                        ext = os.path.splitext(original)[1].lower()
+                        if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                            ext = ".png"
+                        name = f"layer-{layer_id}{ext}"
+                        plan.append((os.path.join(doc_dir, group, name),
+                                     original, None))
+                        copied.append(layer_id)
+                    elif blob is not None:
+                        name = f"layer-{layer_id}.png"
+                        plan.append((os.path.join(doc_dir, group, name),
+                                     None, blob))
+                        uploaded.append(layer_id)
+                    else:
+                        missing.append({"panelId": group,
+                                        "layerId": layer_id,
+                                        "ref": ref})
+                        continue
+                    layer["source"] = {"type": "file", "file": name,
+                                       "sourceRef": ref}
+                elif stype in ("local", "file"):
+                    name = source.get("file") \
+                        if stype == "file" else f"layer-{layer_id}.png"
+                    if not isinstance(name, str) \
+                            or not _MANGA_FILE_RE.match(name):
+                        return {"ok": False,
+                                "error": "資産参照が不正です。"}
+                    dest = os.path.join(doc_dir, group, name)
+                    if blob is not None:
+                        plan.append((dest, None, blob))
+                        uploaded.append(layer_id)
+                    elif not os.path.isfile(dest):
+                        missing.append({"panelId": group,
+                                        "layerId": layer_id,
+                                        "ref": source.get("sourceRef")})
+                        continue
+                    layer["source"] = {
+                        "type": "file", "file": name,
+                        "sourceRef": source.get("sourceRef")}
+                else:
+                    return {"ok": False,
+                            "error": "レイヤー実体が不正です。"}
+                referenced.setdefault(group, set()).add(
+                    layer["source"]["file"])
+            if missing:
+                return {"ok": False, "error": "missingOriginals",
+                        "missing": missing}
+            # Assets first (each atomic), then struct.json, so a
+            # crash never leaves struct pointing at unwritten files.
+            for dest, original, blob in plan:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if blob is not None:
+                    _atomic_write(dest, blob)
+                elif os.path.realpath(original) != os.path.realpath(dest):
+                    tmp = dest + ".tmp"
+                    shutil.copyfile(original, tmp)
+                    os.replace(tmp, dest)
+            for group, blob in composites.items():
+                if isinstance(group, str) and _MANGA_ID_RE.match(group):
+                    _atomic_write(
+                        os.path.join(doc_dir, group, "composite.png"),
+                        blob)
+                    referenced.setdefault(group, set()).add(
+                        "composite.png")
+            if args.get("thumbBase64"):
+                try:
+                    _atomic_write(
+                        os.path.join(doc_dir, "thumb.jpg"),
+                        base64.b64decode(args["thumbBase64"],
+                                         validate=True))
+                except Exception:  # noqa: BLE001 - thumb is optional
+                    pass
+            _atomic_write(
+                os.path.join(doc_dir, "struct.json"),
+                json.dumps(struct, ensure_ascii=False).encode("utf-8"))
+            # Orphan sweep: layer files / group folders the new
+            # struct no longer references.
+            if os.path.isdir(doc_dir):
+                for entry in os.listdir(doc_dir):
+                    group_dir = os.path.join(doc_dir, entry)
+                    if not os.path.isdir(group_dir):
+                        continue
+                    keep = referenced.get(entry)
+                    if keep is None:
+                        shutil.rmtree(group_dir, ignore_errors=True)
+                        continue
+                    for name in os.listdir(group_dir):
+                        if name.startswith("layer-") \
+                                and name not in keep:
+                            try:
+                                os.remove(os.path.join(group_dir, name))
+                            except OSError:
+                                pass
+            updated = _now_iso()
+            conn.execute(
+                "INSERT INTO manga_documents (id, title, updated_at)"
+                " VALUES (?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET title = excluded.title,"
+                " updated_at = excluded.updated_at",
+                (doc_id, str(doc.get("title") or ""), updated))
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "docId": doc_id, "savedAt": updated,
+            "copied": copied, "uploaded": uploaded}
+
+
+def _manga_index_scan():
+    """Rebuild the manga_documents index from struct.json files
+    (the folders are the truth; the DB is a rebuildable index)
+    and return the document list."""
+    items = []
+    root = _manga_root()
+    if os.path.isdir(root):
+        for entry in sorted(os.listdir(root)):
+            struct_path = os.path.join(root, entry, "struct.json")
+            if not _MANGA_ID_RE.match(entry) \
+                    or not os.path.isfile(struct_path):
+                continue
+            try:
+                with open(struct_path, encoding="utf-8") as f:
+                    struct = json.load(f)
+            except (OSError, ValueError):
+                continue
+            thumb = os.path.join(root, entry, "thumb.jpg")
+            items.append({
+                "id": entry,
+                "title": str(struct.get("title") or ""),
+                "updatedAt": struct.get("updatedAt"),
+                "thumbUrl": _file_url(f"manga/{entry}/thumb.jpg")
+                if os.path.isfile(thumb) else None,
+            })
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            conn.execute("DELETE FROM manga_documents")
+            for item in items:
+                conn.execute(
+                    "INSERT INTO manga_documents (id, title, updated_at)"
+                    " VALUES (?, ?, ?)",
+                    (item["id"], item["title"],
+                     _now_iso() if not isinstance(item["updatedAt"], str)
+                     else item["updatedAt"]))
+            conn.commit()
+        finally:
+            conn.close()
+    items.sort(key=lambda it: it["updatedAt"] or 0, reverse=True)
+    return items
+
+
+def _act_list_manga_documents(args):
+    return {"items": _manga_index_scan()}
+
+
+def _act_load_manga_document(args):
+    doc_id = args.get("id")
+    doc_dir = _manga_doc_dir(doc_id)
+    if not doc_dir:
+        return {"ok": False, "error": "ドキュメントIDが不正です。"}
+    struct_path = os.path.join(doc_dir, "struct.json")
+    if not os.path.isfile(struct_path):
+        return {"ok": False, "error": "ドキュメントが見つかりません。"}
+    with open(struct_path, encoding="utf-8") as f:
+        struct = json.load(f)
+    # Display URLs for materialized file layers (response only;
+    # struct.json itself keeps bare relative file names).
+    for group, layer in _manga_layers(struct):
+        source = layer.get("source") or {}
+        if layer.get("kind") == "image" and source.get("type") == "file" \
+                and isinstance(source.get("file"), str) \
+                and _MANGA_FILE_RE.match(source["file"]):
+            source["imageUrl"] = _file_url(
+                f"manga/{doc_id}/{group}/{source['file']}")
+    composites = []
+    for page in struct.get("pages") or []:
+        for panel in (page or {}).get("panels") or []:
+            pid = (panel or {}).get("id")
+            if isinstance(pid, str) and _MANGA_ID_RE.match(pid) and \
+                    os.path.isfile(os.path.join(
+                        doc_dir, pid, "composite.png")):
+                composites.append({
+                    "panelId": pid,
+                    "url": _file_url(
+                        f"manga/{doc_id}/{pid}/composite.png"),
+                    "version": panel.get("contentVersion"),
+                })
+    return {"ok": True, "document": struct, "composites": composites}
+
+
+def _act_delete_manga_document(args):
+    doc_id = args.get("id")
+    doc_dir = _manga_doc_dir(doc_id)
+    if not doc_dir or not os.path.isdir(doc_dir):
+        return {"ok": False, "error": "ドキュメントが見つかりません。"}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    dest = os.path.join(_trash_dir(), f"manga-{doc_id}-{stamp}")
+    os.makedirs(_trash_dir(), exist_ok=True)
+    if os.path.exists(dest):
+        dest = dest + "-" + str(int(time.time() * 1000) % 100000)
+    shutil.move(doc_dir, dest)
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            conn.execute("DELETE FROM manga_documents WHERE id = ?",
+                         (doc_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "deleted": 1}
+
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -3311,6 +3668,10 @@ ACTIONS = {
     "setCivitaiApiKey": _act_set_civitai_api_key,
     "civitaiVersions": _act_civitai_versions,
     "startCivitaiImport": _act_start_civitai_import,
+    "saveMangaDocument": _act_save_manga_document,
+    "listMangaDocuments": _act_list_manga_documents,
+    "loadMangaDocument": _act_load_manga_document,
+    "deleteMangaDocument": _act_delete_manga_document,
 }
 
 
