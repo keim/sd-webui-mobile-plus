@@ -1,13 +1,13 @@
 """Workbench actions backend for the Mobile+ extension.
 
-Implements the workbench action contract (45 client-facing
+Implements the workbench action contract (46 client-facing
 actions) directly inside Forge's FastAPI app:
 
   POST /mobileplus/api/<action>   the action's args as the JSON body
-  GET  /mobileplus/files/<key>    stored image files (jobs/uploads/saved)
+  GET  /mobileplus/files/<key>    stored image files (jobs/uploads/manga/pages)
 
 State lives in the extension's own workbench-data/ directory: a
-SQLite database (jobs, upload library, saved images, editor source,
+SQLite database (jobs, upload library, archive pages, editor source,
 workspace state, word dictionary, text snippets, save counter,
 generation stats) plus image files under workbench-data/files/.
 Generation runs against Forge's own SD API on loopback
@@ -114,16 +114,6 @@ def _init_db():
               host_path TEXT NOT NULL, image_key TEXT NOT NULL,
               display_key TEXT,
               prompt TEXT,
-              created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS saved_images (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              counter INTEGER NOT NULL, seed INTEGER NOT NULL,
-              source_job_id INTEGER, source_kind TEXT,
-              source_upload_id INTEGER,
-              file_ext TEXT NOT NULL DEFAULT 'png',
-              image_key TEXT NOT NULL, display_key TEXT,
-              params TEXT,
               created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS downloaded_files (
@@ -314,12 +304,6 @@ def _init_db():
                 conn.execute(
                     f"ALTER TABLE upload_images ADD COLUMN {col} {decl}")
         conn.commit()
-        saved_cols = [r[1] for r in conn.execute(
-            "PRAGMA table_info(saved_images)")]
-        if "params" not in saved_cols:
-            conn.execute(
-                "ALTER TABLE saved_images ADD COLUMN params TEXT")
-            conn.commit()
         # Downloaded copies carry their pixel dimensions for
         # the list row (2026-12-13); older rows stay null.
         downloaded_cols = [r[1] for r in conn.execute(
@@ -520,7 +504,7 @@ def _set_phase(job_id, phase):
 
 def _job_flags(row):
     # Markers that only exist inside used_params: edited jobs
-    # (saved from the process pane) carry "edited": true, and
+    # (edited in the process pane) carry "edited": true, and
     # an inpaint run's payload copy carries a "mask" entry.
     try:
         up = json.loads(row["used_params"]) if row["used_params"] else {}
@@ -1123,9 +1107,8 @@ def _save_image_response_fail(error):
 def _params_snapshot(row, edited=False, has_mask=False):
     """The generation parameters of a job / upload row as a
     JSON-able dict (camelCase keys, mirroring the job view).
-    Stored on a saved image at save time so the parameters
-    are inherited by the saved record itself and survive
-    the origin record's deletion (keim 2026-12-09)."""
+    Stored in an archive page's page.json at archive time so
+    the parameters survive the origin record's deletion."""
     if row is None:
         return None
     def _g(key):
@@ -1151,27 +1134,6 @@ def _params_snapshot(row, edited=False, has_mask=False):
         "edited": bool(edited),
         "hasMask": bool(has_mask),
     }
-
-
-def _insert_saved(counter, seed, source_job_id, source_kind,
-                  source_upload_id, file_ext, image_key, display_key,
-                  params=None):
-    with _DB_LOCK:
-        conn = _db()
-        try:
-            conn.execute(
-                "INSERT INTO saved_images (counter, seed, source_job_id, "
-                "source_kind, source_upload_id, file_ext, image_key, "
-                "display_key, params, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (counter, seed, source_job_id, source_kind,
-                 source_upload_id, file_ext, image_key, display_key,
-                 json.dumps(params, ensure_ascii=False) if params else None,
-                 _now_iso()),
-            )
-            conn.commit()
-        finally:
-            conn.close()
 
 
 # --- Action handlers ----------------------------------------------------
@@ -1672,8 +1634,7 @@ def _restore_trash_item(conn, trash_id):
     except (TypeError, ValueError):
         payload = {}
     row = payload.get("row") or {}
-    table = {"job": "jobs", "upload": "upload_images",
-             "saved": "saved_images"}.get(r["kind"])
+    table = {"job": "jobs", "upload": "upload_images"}.get(r["kind"])
     if table and row:
         cols = [c[1] for c in conn.execute(f"PRAGMA table_info({table})")]
         use = [c for c in cols if c in row]
@@ -1815,41 +1776,6 @@ def _act_delete_upload_image(args):
     return {"ok": True, "deleted": 1}
 
 
-def _act_save_upload_image(args):
-    upload = _get_upload(int(args["uploadId"]))
-    if not upload:
-        return _save_image_response_fail(
-            "保存できるアップロード画像が見つかりませんでした。")
-    data = _read_file(upload["image_key"])
-    if data is None:
-        return _save_image_response_fail(
-            "元画像ファイルを読み取れませんでした。")
-    counter = _index_from_args(args)
-    with _DB_LOCK:
-        # The saved name's seed: the upload's own seed when one
-        # was recovered from its infotext at upload time, else
-        # 0 (keim 2026-12-06).
-        seed = upload["result_seed"]
-        if seed is None:
-            seed = 0
-        name = f"{counter}-{seed}"
-        file_ext = upload["stored_name"].rsplit(".", 1)[-1].lower()
-        image_key = f"saved/{name}.{file_ext}"
-        _write_file(image_key, data)
-        display_key = None
-        if upload["display_key"]:
-            display = _read_file(upload["display_key"])
-            if display:
-                display_key = f"saved/{name}.display.jpg"
-                _write_file(display_key, display)
-        _insert_saved(counter, seed, None, "upload", upload["id"],
-                      file_ext, image_key, display_key,
-                      params=_params_snapshot(upload))
-        _store_save_index(counter)
-    return {"ok": True, "error": None, "name": name,
-            "counter": counter, "seed": seed}
-
-
 def _act_create_job(args):
     _sweep_timeouts()
     # Payload passthrough: the client composes the complete sdapi
@@ -1961,7 +1887,6 @@ def _act_create_edited_job(args):
     source_kind = args.get("sourceKind")
     src_job = None
     src_upload = None
-    src_saved = None
     conn = _db()
     try:
         if source_kind == "job":
@@ -1980,34 +1905,6 @@ def _act_create_edited_job(args):
                 return _fail("加工元のアップロード画像が見つかりません。")
             src_upload = dict(row)
             image_key = f"uploads/{src_upload['stored_name']}"
-        elif source_kind == "saved":
-            # A saved image is a first-class edit source (keim
-            # 2026-12-06, plan A): its own file is the base, and
-            # the record it was copied from (kept on the saved
-            # row) supplies the metadata inheritance when it
-            # still exists — the saved copy itself survives the
-            # origin's deletion.
-            row = conn.execute(
-                "SELECT * FROM saved_images WHERE id = ?",
-                (args.get("savedId"),)).fetchone()
-            if row is None:
-                return _fail("加工元の保存画像が見つかりません。")
-            src_saved = dict(row)
-            image_key = src_saved["image_key"]
-            if (src_saved["source_kind"] == "job"
-                    and src_saved["source_job_id"]):
-                jrow = conn.execute(
-                    "SELECT * FROM jobs WHERE id = ?",
-                    (src_saved["source_job_id"],)).fetchone()
-                if jrow is not None:
-                    src_job = dict(jrow)
-            elif (src_saved["source_kind"] == "upload"
-                    and src_saved["source_upload_id"]):
-                urow = conn.execute(
-                    "SELECT * FROM upload_images WHERE id = ?",
-                    (src_saved["source_upload_id"],)).fetchone()
-                if urow is not None:
-                    src_upload = dict(urow)
         else:
             return _fail("加工元の画像が指定されていません。")
     finally:
@@ -2029,7 +1926,7 @@ def _act_create_edited_job(args):
             # source image itself is one of the layers): take it
             # as the result as-is — no tone (suspended) and no
             # compositing over the source. Transparency survives
-            # into the saved PNG; a fully opaque result is stored
+            # into the PNG; a fully opaque result is stored
             # as RGB like before.
             layer = Image.open(
                 io.BytesIO(base64.b64decode(drawing_b64))).convert("RGBA")
@@ -2074,12 +1971,6 @@ def _act_create_edited_job(args):
     with _DB_LOCK:
         conn = _db()
         try:
-            snap = None
-            if src_saved is not None and src_saved.get("params"):
-                try:
-                    snap = json.loads(src_saved["params"]) or {}
-                except (TypeError, ValueError):
-                    snap = None
             meta = src_job if src_job is not None else src_upload
 
             def _inh(key, snap_key=None):
@@ -2090,8 +1981,6 @@ def _act_create_edited_job(args):
                         v = None
                     if v is not None:
                         return v
-                if snap is not None:
-                    return snap.get(snap_key or key)
                 return None
 
             cur = conn.execute(
@@ -2128,20 +2017,8 @@ def _act_create_edited_job(args):
             job_id = cur.lastrowid
             # Lineage: the edited job's parent is the image
             # that was processed; it inherits the parent's
-            # root (an upload is its own root). For a saved
-            # source the parent is the saved image itself and
-            # the root follows the record it was copied from
-            # (the saved image is its own root when that origin
-            # is unknown or gone).
-            if src_saved is not None:
-                parent_ref = f"saved:{src_saved['id']}"
-                if src_job is not None:
-                    root_ref = src_job["root_ref"] or f"job:{src_job['id']}"
-                elif src_upload is not None:
-                    root_ref = f"upload:{src_upload['id']}"
-                else:
-                    root_ref = parent_ref
-            elif src_job is not None:
+            # root (an upload is its own root).
+            if src_job is not None:
                 parent_ref = f"job:{src_job['id']}"
                 root_ref = src_job["root_ref"] or parent_ref
             else:
@@ -2168,7 +2045,6 @@ def _act_create_edited_job(args):
         "sourceKind": source_kind,
         "sourceJobId": src_job["id"] if src_job else None,
         "sourceUploadId": src_upload["id"] if src_upload else None,
-        "sourceSavedId": src_saved["id"] if src_saved else None,
         "brightness": brightness,
         "saturation": saturation,
         "contrast": contrast,
@@ -2181,8 +2057,6 @@ def _act_create_edited_job(args):
         if _cand is not None and _cand.get("result_seed") is not None:
             inherited_seed = _cand["result_seed"]
             break
-    if inherited_seed is None and src_saved is not None:
-        inherited_seed = src_saved["seed"]
     if inherited_seed is None:
         # No seed to inherit (e.g. a non-SD upload): carry the
         # edited job's own id so the processed image stays
@@ -2248,126 +2122,6 @@ def _act_delete_jobs(args):
                         os.remove(mask)
                     except OSError:
                         pass
-                deleted += 1
-            conn.commit()
-        finally:
-            conn.close()
-    return {"ok": True, "deleted": deleted}
-
-
-def _act_save_job_image(args):
-    job = _get_job(int(args["jobId"]))
-    if (not job or job["kind"] != "generate"
-            or job["status"] != "completed" or not job["image_key"]):
-        return _save_image_response_fail(
-            "保存できる生成結果が見つかりませんでした。")
-    if job["result_seed"] is None and not _job_flags(job)[0]:
-        return _save_image_response_fail(
-            "シードが記録されていない生成は保存できません。")
-    data = _read_file(job["image_key"])
-    if data is None:
-        return _save_image_response_fail(
-            "元画像ファイルを読み取れませんでした。")
-    if not data.startswith(PNG_SIG):
-        return _save_image_response_fail(
-            "元画像ファイルの形式が PNG ではありませんでした。")
-    counter = _index_from_args(args)
-    with _DB_LOCK:
-        # Edited jobs created before the seed fallback carry
-        # their job id as the seed substitute.
-        seed = job["result_seed"]
-        if seed is None:
-            seed = job["id"]
-        name = f"{counter}-{seed}"
-        image_key = f"saved/{name}.png"
-        _write_file(image_key, data)
-        display_key = None
-        if job["display_key"]:
-            display = _read_file(job["display_key"])
-            if display:
-                display_key = f"saved/{name}.display.jpg"
-                _write_file(display_key, display)
-        job_edited, job_has_mask = _job_flags(job)
-        _insert_saved(counter, seed, job["id"], "job", None, "png",
-                      image_key, display_key,
-                      params=_params_snapshot(
-                          job, edited=job_edited,
-                          has_mask=job_has_mask))
-        _store_save_index(counter)
-    return {"ok": True, "error": None, "name": name,
-            "counter": counter, "seed": seed}
-
-
-def _act_list_saved_images(args):
-    limit = args.get("limit") or 100
-    limit = max(1, min(200, int(limit)))
-    conn = _db()
-    try:
-        rows = conn.execute(
-            "SELECT * FROM saved_images ORDER BY id DESC LIMIT ?",
-            (limit,)).fetchall()
-        saved = []
-        for r in rows:
-            row = dict(r)
-            snap = {}
-            if row.get("params"):
-                try:
-                    snap = json.loads(row["params"]) or {}
-                except (TypeError, ValueError):
-                    snap = {}
-            saved.append({
-                "id": row["id"],
-                "counter": row["counter"],
-                "seed": row["seed"],
-                "name": f"{row['counter']}-{row['seed']}",
-                "sourceJobId": row["source_job_id"],
-                "sourceKind": row["source_kind"],
-                "sourceUploadId": row["source_upload_id"],
-                "fileExt": row["file_ext"],
-                "imageUrl": _file_url(row["image_key"]),
-                "displayUrl": _file_url(
-                    row["display_key"] or row["image_key"]),
-                "createdAt": row["created_at"],
-                "prompt": snap.get("prompt"),
-                "negativePrompt": snap.get("negativePrompt"),
-                "generationPrompt": snap.get("generationPrompt"),
-                "extraNegativePrompt": snap.get("extraNegativePrompt"),
-                "model": snap.get("model"),
-                "mode": snap.get("mode"),
-                "edited": bool(snap.get("edited")),
-                "hasMask": bool(snap.get("hasMask")),
-                "width": snap.get("width"),
-                "height": snap.get("height"),
-            })
-        return {"saved": saved}
-    finally:
-        conn.close()
-
-
-def _act_delete_saved_images(args):
-    deleted = 0
-    with _DB_LOCK:
-        conn = _db()
-        try:
-            for saved_id in args.get("ids") or []:
-                row = conn.execute(
-                    "SELECT * FROM saved_images WHERE id = ?",
-                    (int(saved_id),)).fetchone()
-                if not row:
-                    continue
-                prompt = None
-                if row["params"]:
-                    try:
-                        prompt = (json.loads(row["params"]) or {}).get("prompt")
-                    except (TypeError, ValueError):
-                        prompt = None
-                _move_to_trash(
-                    conn, "saved", dict(row),
-                    os.path.basename(row["image_key"]),
-                    prompt,
-                    [row["image_key"], row["display_key"]])
-                conn.execute("DELETE FROM saved_images WHERE id = ?",
-                             (int(saved_id),))
                 deleted += 1
             conn.commit()
         finally:
@@ -2860,7 +2614,7 @@ def _act_record_download(args):
         # tab's own buttons point here), and only the
         # known file families may be copied.
         if source_key.startswith("downloaded/") or not (
-            source_key.startswith(("jobs/", "uploads/", "saved/"))
+            source_key.startswith(("jobs/", "uploads/", "manga/", "pages/"))
         ):
             return {"ok": False, "error": "unsupported source"}
         data = _read_file(source_key)
@@ -3283,7 +3037,7 @@ def _act_start_civitai_import(args):
 #   files/manga/<docId>/_page/layer-<layerId>.<ext>   (pageLayers)
 # struct.json image references are bare relative file names.
 # Server-reference layers (affine placement of a generated /
-# uploaded / saved original) are materialized by a server-side
+# uploaded original) are materialized by a server-side
 # copy here — no upload; only locally pixel-edited layers carry
 # uploaded bytes. sourceRef provenance stays in struct.json.
 
@@ -3296,10 +3050,18 @@ def _manga_root():
     return os.path.join(_STATE["data_dir"], "files", "manga")
 
 
-def _manga_doc_dir(doc_id):
+def _pages_root():
+    # Archive pages (keim 2026-12-22): a page that belongs to
+    # no document still gets exactly one folder, one level
+    # under files/: files/pages/<pageId>/page.json + assets.
+    return os.path.join(_STATE["data_dir"], "files", "pages")
+
+
+def _manga_doc_dir(doc_id, kind="document"):
     if not isinstance(doc_id, str) or not _MANGA_ID_RE.match(doc_id):
         return None
-    return os.path.join(_manga_root(), doc_id)
+    root = _pages_root() if kind == "page" else _manga_root()
+    return os.path.join(root, doc_id)
 
 
 def _atomic_write(path, data):
@@ -3314,8 +3076,7 @@ def _manga_original_path(conn, ref):
     """Filesystem path of a server-reference original, or None."""
     if not isinstance(ref, dict):
         return None
-    table = {"job": "jobs", "upload": "upload_images",
-             "saved": "saved_images"}.get(ref.get("kind"))
+    table = {"job": "jobs", "upload": "upload_images"}.get(ref.get("kind"))
     if not table:
         return None
     try:
@@ -3347,12 +3108,15 @@ def _manga_layers(doc):
                 yield "_page", layer
 
 
-def _act_save_manga_document(args):
+def _save_manga_like(args, kind="document"):
     doc = args.get("document")
     if not isinstance(doc, dict):
         return {"ok": False, "error": "ドキュメントが不正です。"}
     doc_id = doc.get("id")
-    doc_dir = _manga_doc_dir(doc_id)
+    doc_dir = _manga_doc_dir(doc_id, kind)
+    if kind == "page" and len(doc.get("pages") or []) != 1:
+        return {"ok": False,
+                "error": "アーカイブページは1ページのみ保存できます。"}
     if not doc_dir:
         return {"ok": False, "error": "ドキュメントIDが不正です。"}
     # Uploaded bytes keyed by (group, layer): dirty local assets
@@ -3479,16 +3243,20 @@ def _act_save_manga_document(args):
                         blob)
                     referenced.setdefault(group, set()).add(
                         "composite.png")
-            if args.get("thumbBase64"):
-                try:
-                    _atomic_write(
-                        os.path.join(doc_dir, "thumb.jpg"),
-                        base64.b64decode(args["thumbBase64"],
-                                         validate=True))
-                except Exception:  # noqa: BLE001 - thumb is optional
-                    pass
+            for key, name in (("thumbBase64", "thumb.jpg"),
+                              ("displayBase64", "display.jpg")):
+                if args.get(key):
+                    try:
+                        _atomic_write(
+                            os.path.join(doc_dir, name),
+                            base64.b64decode(args[key],
+                                             validate=True))
+                    except Exception:  # noqa: BLE001 - optional
+                        pass
             _atomic_write(
-                os.path.join(doc_dir, "struct.json"),
+                os.path.join(
+                    doc_dir,
+                    "page.json" if kind == "page" else "struct.json"),
                 json.dumps(struct, ensure_ascii=False).encode("utf-8"))
             # Orphan sweep: layer files / group folders the new
             # struct no longer references.
@@ -3509,17 +3277,28 @@ def _act_save_manga_document(args):
                             except OSError:
                                 pass
             updated = _now_iso()
-            conn.execute(
-                "INSERT INTO manga_documents (id, title, updated_at)"
-                " VALUES (?, ?, ?)"
-                " ON CONFLICT(id) DO UPDATE SET title = excluded.title,"
-                " updated_at = excluded.updated_at",
-                (doc_id, str(doc.get("title") or ""), updated))
-            conn.commit()
+            if kind == "document":
+                conn.execute(
+                    "INSERT INTO manga_documents (id, title, updated_at)"
+                    " VALUES (?, ?, ?)"
+                    " ON CONFLICT(id) DO UPDATE SET"
+                    " title = excluded.title,"
+                    " updated_at = excluded.updated_at",
+                    (doc_id, str(doc.get("title") or ""), updated))
+                conn.commit()
         finally:
             conn.close()
-    return {"ok": True, "docId": doc_id, "savedAt": updated,
+    return {"ok": True, "docId": doc_id, "pageId": doc_id,
+            "savedAt": updated,
             "copied": copied, "uploaded": uploaded}
+
+
+def _act_save_manga_document(args):
+    return _save_manga_like(args, "document")
+
+
+def _act_save_archive_page(args):
+    return _save_manga_like(args, "page")
 
 
 def _manga_index_scan():
@@ -3569,12 +3348,13 @@ def _act_list_manga_documents(args):
     return {"items": _manga_index_scan()}
 
 
-def _act_load_manga_document(args):
+def _load_manga_like(args, kind="document"):
     doc_id = args.get("id")
-    doc_dir = _manga_doc_dir(doc_id)
+    doc_dir = _manga_doc_dir(doc_id, kind)
     if not doc_dir:
         return {"ok": False, "error": "ドキュメントIDが不正です。"}
-    struct_path = os.path.join(doc_dir, "struct.json")
+    struct_path = os.path.join(
+        doc_dir, "page.json" if kind == "page" else "struct.json")
     if not os.path.isfile(struct_path):
         return {"ok": False, "error": "ドキュメントが見つかりません。"}
     with open(struct_path, encoding="utf-8") as f:
@@ -3587,7 +3367,8 @@ def _act_load_manga_document(args):
                 and isinstance(source.get("file"), str) \
                 and _MANGA_FILE_RE.match(source["file"]):
             source["imageUrl"] = _file_url(
-                f"manga/{doc_id}/{group}/{source['file']}")
+                f"{'pages' if kind == 'page' else 'manga'}"
+                f"/{doc_id}/{group}/{source['file']}")
     composites = []
     for page in struct.get("pages") or []:
         for panel in (page or {}).get("panels") or []:
@@ -3598,32 +3379,226 @@ def _act_load_manga_document(args):
                 composites.append({
                     "panelId": pid,
                     "url": _file_url(
-                        f"manga/{doc_id}/{pid}/composite.png"),
+                        f"{'pages' if kind == 'page' else 'manga'}"
+                        f"/{doc_id}/{pid}/composite.png"),
                     "version": panel.get("contentVersion"),
                 })
     return {"ok": True, "document": struct, "composites": composites}
 
 
-def _act_delete_manga_document(args):
-    doc_id = args.get("id")
-    doc_dir = _manga_doc_dir(doc_id)
+def _act_load_manga_document(args):
+    return _load_manga_like(args, "document")
+
+
+def _act_load_archive_page(args):
+    return _load_manga_like(args, "page")
+
+
+def _delete_manga_like(doc_id, kind="document"):
+    doc_dir = _manga_doc_dir(doc_id, kind)
     if not doc_dir or not os.path.isdir(doc_dir):
-        return {"ok": False, "error": "ドキュメントが見つかりません。"}
+        return False
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    dest = os.path.join(_trash_dir(), f"manga-{doc_id}-{stamp}")
+    prefix = "page" if kind == "page" else "manga"
+    dest = os.path.join(_trash_dir(), f"{prefix}-{doc_id}-{stamp}")
     os.makedirs(_trash_dir(), exist_ok=True)
     if os.path.exists(dest):
         dest = dest + "-" + str(int(time.time() * 1000) % 100000)
     shutil.move(doc_dir, dest)
-    with _DB_LOCK:
-        conn = _db()
-        try:
-            conn.execute("DELETE FROM manga_documents WHERE id = ?",
-                         (doc_id,))
-            conn.commit()
-        finally:
-            conn.close()
+    if kind == "document":
+        with _DB_LOCK:
+            conn = _db()
+            try:
+                conn.execute(
+                    "DELETE FROM manga_documents WHERE id = ?",
+                    (doc_id,))
+                conn.commit()
+            finally:
+                conn.close()
+    return True
+
+
+def _act_delete_manga_document(args):
+    if not _delete_manga_like(args.get("id"), "document"):
+        return {"ok": False, "error": "ドキュメントが見つかりません。"}
     return {"ok": True, "deleted": 1}
+
+
+def _act_delete_archive_pages(args):
+    deleted = 0
+    for page_id in args.get("ids") or []:
+        if _delete_manga_like(page_id, "page"):
+            deleted += 1
+    return {"ok": True, "deleted": deleted}
+
+
+def _act_list_archive_pages(args):
+    """Archive = standalone manga pages (keim 2026-12-22).
+    The folders are the truth; scan files/pages/*/page.json."""
+    items = []
+    root = _pages_root()
+    if os.path.isdir(root):
+        for entry in sorted(os.listdir(root)):
+            page_path = os.path.join(root, entry, "page.json")
+            if not _MANGA_ID_RE.match(entry) \
+                    or not os.path.isfile(page_path):
+                continue
+            try:
+                with open(page_path, encoding="utf-8") as f:
+                    doc = json.load(f)
+            except (OSError, ValueError):
+                continue
+            page = (doc.get("pages") or [{}])[0] or {}
+            archive = doc.get("archive") or {}
+            params = archive.get("params") or {}
+            thumb = os.path.join(root, entry, "thumb.jpg")
+            display = os.path.join(root, entry, "display.jpg")
+            items.append({
+                "id": entry,
+                "name": str(doc.get("title") or entry),
+                "title": str(doc.get("title") or entry),
+                "width": page.get("width"),
+                "height": page.get("height"),
+                "thumbUrl": _file_url(f"pages/{entry}/thumb.jpg")
+                if os.path.isfile(thumb) else None,
+                "displayUrl": _file_url(f"pages/{entry}/display.jpg")
+                if os.path.isfile(display) else None,
+                "imageUrl": _file_url(f"pages/{entry}/display.jpg")
+                if os.path.isfile(display) else None,
+                "createdAt": archive.get("createdAt"),
+                "updatedAt": doc.get("updatedAt"),
+                "counter": archive.get("counter"),
+                "seed": archive.get("seed"),
+                "sourceKind": archive.get("sourceKind"),
+                "sourceId": archive.get("sourceId"),
+                "prompt": params.get("prompt"),
+                "generationPrompt": params.get("generationPrompt"),
+                "model": params.get("model"),
+            })
+    items.sort(key=lambda it: str(it.get("updatedAt") or ""),
+               reverse=True)
+    return {"items": items}
+
+
+def _act_archive_image(args):
+    """Archive one job / upload image as a standalone manga
+    page (keim 2026-12-22): page folder + page.json holding
+    one frameless full-page panel whose single image layer
+    references the original (materialized by server-side
+    copy, no upload). display.jpg / thumb.jpg are the whole
+    composite (= the image itself here)."""
+    source_kind = args.get("sourceKind")
+    if source_kind == "job":
+        row = _get_job(int(args.get("jobId") or 0))
+        if (not row or row["kind"] != "generate"
+                or row["status"] != "completed"
+                or not row["image_key"]):
+            return _save_image_response_fail(
+                "アーカイブできる生成結果が見つかりませんでした。")
+        if row["result_seed"] is None and not _job_flags(row)[0]:
+            return _save_image_response_fail(
+                "シードが記録されていない生成はアーカイブできません。")
+        seed = row["result_seed"]
+        if seed is None:
+            seed = row["id"]
+        image_key = row["image_key"]
+        source_id = row["id"]
+        edited, has_mask = _job_flags(row)
+        params = _params_snapshot(row, edited=edited,
+                                  has_mask=has_mask)
+    elif source_kind == "upload":
+        row = _get_upload(int(args.get("uploadId") or 0))
+        if not row:
+            return _save_image_response_fail(
+                "アーカイブできるアップロード画像が見つかりませんでした。")
+        seed = row["result_seed"]
+        if seed is None:
+            seed = 0
+        image_key = row["image_key"]
+        source_id = row["id"]
+        params = _params_snapshot(row)
+    else:
+        return _save_image_response_fail(
+            "アーカイブ元の画像が指定されていません。")
+    data = _read_file(image_key)
+    if data is None:
+        return _save_image_response_fail(
+            "元画像ファイルを読み取れませんでした。")
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as img:
+            width, height = img.size
+    except Exception:  # noqa: BLE001
+        return _save_image_response_fail(
+            "元画像ファイルを読み取れませんでした。")
+    counter = _index_from_args(args)
+    name = f"{counter}-{seed}"
+    page_id = f"page-{name}"
+    if os.path.isdir(os.path.join(_pages_root(), page_id)):
+        page_id = page_id + "-" + str(int(time.time() * 1000) % 1000000)
+    now_ms = int(time.time() * 1000)
+    doc = {
+        "version": 1,
+        "id": page_id,
+        "title": name,
+        "storage": "page",
+        "archive": {
+            "counter": counter, "seed": seed,
+            "sourceKind": source_kind, "sourceId": source_id,
+            "params": params, "createdAt": _now_iso(),
+        },
+        "pages": [{
+            "id": "page-1",
+            "width": width, "height": height,
+            "direction": "rtl",
+            "panels": [{
+                "id": "panel-1",
+                "frame": {
+                    "points": [
+                        {"x": 0, "y": 0}, {"x": width, "y": 0},
+                        {"x": width, "y": height},
+                        {"x": 0, "y": height}],
+                    "style": "none",
+                },
+                "layers": [{
+                    "id": "layer-1", "name": "画像",
+                    "visible": True, "blend": "source-over",
+                    "alpha": 100, "outline": None,
+                    "contentVersion": 1, "kind": "image",
+                    "source": {"type": "server", "ref": {
+                        "kind": source_kind, "id": source_id},
+                        "imageUrl": _file_url(image_key)},
+                    "naturalWidth": width,
+                    "naturalHeight": height,
+                    "affine": {"a": 1, "b": 0, "c": 0, "d": 1,
+                               "e": 0, "f": 0},
+                    "painted": True,
+                }],
+                "contentVersion": 1,
+            }],
+            "pageLayers": [],
+        }],
+        "updatedAt": now_ms,
+    }
+    display = _make_display_jpeg(data)
+    thumb = _make_display_jpeg(data, max_px=128, quality=80)
+    res = _save_manga_like({
+        "document": doc, "assets": [],
+        "composites": [{
+            "panelId": "panel-1",
+            "dataBase64": base64.b64encode(data).decode("ascii"),
+        }] if data.startswith(PNG_SIG) else [],
+        "displayBase64": base64.b64encode(display).decode("ascii")
+        if display else None,
+        "thumbBase64": base64.b64encode(thumb).decode("ascii")
+        if thumb else None,
+    }, "page")
+    if not res.get("ok"):
+        return _save_image_response_fail(
+            res.get("error") or "アーカイブできませんでした。")
+    _store_save_index(counter)
+    return {"ok": True, "error": None, "name": name,
+            "counter": counter, "seed": seed, "pageId": page_id}
 
 
 ACTIONS = {
@@ -3638,7 +3613,6 @@ ACTIONS = {
     "uploadEditorImage": _act_upload_editor_image,
     "listUploadImages": _act_list_upload_images,
     "deleteUploadImage": _act_delete_upload_image,
-    "saveUploadImage": _act_save_upload_image,
     "createJob": _act_create_job,
     "removeBackground": _act_remove_background,
     "estimateDepth": _act_estimate_depth,
@@ -3649,9 +3623,11 @@ ACTIONS = {
     "createEditedJob": _act_create_edited_job,
     "pollGenerationJob": _act_poll_generation_job,
     "deleteJobs": _act_delete_jobs,
-    "saveJobImage": _act_save_job_image,
-    "listSavedImages": _act_list_saved_images,
-    "deleteSavedImages": _act_delete_saved_images,
+    "archiveImage": _act_archive_image,
+    "listArchivePages": _act_list_archive_pages,
+    "loadArchivePage": _act_load_archive_page,
+    "saveArchivePage": _act_save_archive_page,
+    "deleteArchivePages": _act_delete_archive_pages,
     "recordDownload": _act_record_download,
     "listDownloaded": _act_list_downloaded,
     "deleteDownloaded": _act_delete_downloaded,
