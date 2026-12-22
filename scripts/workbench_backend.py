@@ -168,11 +168,6 @@ def _init_db():
               job_id INTEGER,
               created_at TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS manga_documents (
-              id TEXT PRIMARY KEY,
-              title TEXT NOT NULL DEFAULT '',
-              updated_at TEXT NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS generation_stats (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               job_id INTEGER, model TEXT,
@@ -3029,25 +3024,23 @@ def _act_start_civitai_import(args):
         daemon=True).start()
     return {"ok": True, "error": None, "kind": kind, "name": name}
 
-# --- Manga documents (phase 4, keim 2026-12-21) -------------------
-# The browser-local copy is the working truth; the server folder
-# is a snapshot written only on explicit save. Layout:
-#   files/manga/<docId>/struct.json
-#   files/manga/<docId>/<panelId>/layer-<layerId>.<ext>
-#   files/manga/<docId>/_page/layer-<layerId>.<ext>   (pageLayers)
-# struct.json image references are bare relative file names.
+# --- Archive pages (keim 2026-12-22) -----------------------------
+# Server save is unified into the archive: the only server-side
+# manga storage is a standalone page folder, written only on
+# explicit archive save. Layout:
+#   files/pages/<pageId>/page.json
+#   files/pages/<pageId>/<panelId>/layer-<layerId>.<ext>
+#   files/pages/<pageId>/_page/layer-<layerId>.<ext>  (pageLayers)
+#   files/pages/<pageId>/display.jpg + thumb.jpg (composite)
+# page.json image references are bare relative file names.
 # Server-reference layers (affine placement of a generated /
-# uploaded original) are materialized by a server-side
-# copy here — no upload; only locally pixel-edited layers carry
-# uploaded bytes. sourceRef provenance stays in struct.json.
+# uploaded original) are materialized by a server-side copy
+# here — no upload; only locally pixel-edited layers carry
+# uploaded bytes. sourceRef provenance stays in page.json.
 
 _MANGA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _MANGA_FILE_RE = re.compile(
     r"^layer-[A-Za-z0-9][A-Za-z0-9_-]*\.(png|jpg|jpeg|webp)$")
-
-
-def _manga_root():
-    return os.path.join(_STATE["data_dir"], "files", "manga")
 
 
 def _pages_root():
@@ -3057,11 +3050,10 @@ def _pages_root():
     return os.path.join(_STATE["data_dir"], "files", "pages")
 
 
-def _manga_doc_dir(doc_id, kind="document"):
+def _manga_doc_dir(doc_id):
     if not isinstance(doc_id, str) or not _MANGA_ID_RE.match(doc_id):
         return None
-    root = _pages_root() if kind == "page" else _manga_root()
-    return os.path.join(root, doc_id)
+    return os.path.join(_pages_root(), doc_id)
 
 
 def _atomic_write(path, data):
@@ -3108,13 +3100,13 @@ def _manga_layers(doc):
                 yield "_page", layer
 
 
-def _save_manga_like(args, kind="document"):
+def _save_archive_page(args):
     doc = args.get("document")
     if not isinstance(doc, dict):
         return {"ok": False, "error": "ドキュメントが不正です。"}
     doc_id = doc.get("id")
-    doc_dir = _manga_doc_dir(doc_id, kind)
-    if kind == "page" and len(doc.get("pages") or []) != 1:
+    doc_dir = _manga_doc_dir(doc_id)
+    if len(doc.get("pages") or []) != 1:
         return {"ok": False,
                 "error": "アーカイブページは1ページのみ保存できます。"}
     if not doc_dir:
@@ -3226,8 +3218,8 @@ def _save_manga_like(args, kind="document"):
             if missing:
                 return {"ok": False, "error": "missingOriginals",
                         "missing": missing}
-            # Assets first (each atomic), then struct.json, so a
-            # crash never leaves struct pointing at unwritten files.
+            # Assets first (each atomic), then page.json, so a
+            # crash never leaves it pointing at unwritten files.
             for dest, original, blob in plan:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 if blob is not None:
@@ -3254,12 +3246,10 @@ def _save_manga_like(args, kind="document"):
                     except Exception:  # noqa: BLE001 - optional
                         pass
             _atomic_write(
-                os.path.join(
-                    doc_dir,
-                    "page.json" if kind == "page" else "struct.json"),
+                os.path.join(doc_dir, "page.json"),
                 json.dumps(struct, ensure_ascii=False).encode("utf-8"))
             # Orphan sweep: layer files / group folders the new
-            # struct no longer references.
+            # page.json no longer references.
             if os.path.isdir(doc_dir):
                 for entry in os.listdir(doc_dir):
                     group_dir = os.path.join(doc_dir, entry)
@@ -3277,15 +3267,6 @@ def _save_manga_like(args, kind="document"):
                             except OSError:
                                 pass
             updated = _now_iso()
-            if kind == "document":
-                conn.execute(
-                    "INSERT INTO manga_documents (id, title, updated_at)"
-                    " VALUES (?, ?, ?)"
-                    " ON CONFLICT(id) DO UPDATE SET"
-                    " title = excluded.title,"
-                    " updated_at = excluded.updated_at",
-                    (doc_id, str(doc.get("title") or ""), updated))
-                conn.commit()
         finally:
             conn.close()
     return {"ok": True, "docId": doc_id, "pageId": doc_id,
@@ -3293,82 +3274,30 @@ def _save_manga_like(args, kind="document"):
             "copied": copied, "uploaded": uploaded}
 
 
-def _act_save_manga_document(args):
-    return _save_manga_like(args, "document")
-
-
 def _act_save_archive_page(args):
-    return _save_manga_like(args, "page")
+    return _save_archive_page(args)
 
 
-def _manga_index_scan():
-    """Rebuild the manga_documents index from struct.json files
-    (the folders are the truth; the DB is a rebuildable index)
-    and return the document list."""
-    items = []
-    root = _manga_root()
-    if os.path.isdir(root):
-        for entry in sorted(os.listdir(root)):
-            struct_path = os.path.join(root, entry, "struct.json")
-            if not _MANGA_ID_RE.match(entry) \
-                    or not os.path.isfile(struct_path):
-                continue
-            try:
-                with open(struct_path, encoding="utf-8") as f:
-                    struct = json.load(f)
-            except (OSError, ValueError):
-                continue
-            thumb = os.path.join(root, entry, "thumb.jpg")
-            items.append({
-                "id": entry,
-                "title": str(struct.get("title") or ""),
-                "updatedAt": struct.get("updatedAt"),
-                "thumbUrl": _file_url(f"manga/{entry}/thumb.jpg")
-                if os.path.isfile(thumb) else None,
-            })
-    with _DB_LOCK:
-        conn = _db()
-        try:
-            conn.execute("DELETE FROM manga_documents")
-            for item in items:
-                conn.execute(
-                    "INSERT INTO manga_documents (id, title, updated_at)"
-                    " VALUES (?, ?, ?)",
-                    (item["id"], item["title"],
-                     _now_iso() if not isinstance(item["updatedAt"], str)
-                     else item["updatedAt"]))
-            conn.commit()
-        finally:
-            conn.close()
-    items.sort(key=lambda it: it["updatedAt"] or 0, reverse=True)
-    return items
 
-
-def _act_list_manga_documents(args):
-    return {"items": _manga_index_scan()}
-
-
-def _load_manga_like(args, kind="document"):
+def _load_archive_page(args):
     doc_id = args.get("id")
-    doc_dir = _manga_doc_dir(doc_id, kind)
+    doc_dir = _manga_doc_dir(doc_id)
     if not doc_dir:
-        return {"ok": False, "error": "ドキュメントIDが不正です。"}
-    struct_path = os.path.join(
-        doc_dir, "page.json" if kind == "page" else "struct.json")
+        return {"ok": False, "error": "ページIDが不正です。"}
+    struct_path = os.path.join(doc_dir, "page.json")
     if not os.path.isfile(struct_path):
-        return {"ok": False, "error": "ドキュメントが見つかりません。"}
+        return {"ok": False, "error": "アーカイブページが見つかりません。"}
     with open(struct_path, encoding="utf-8") as f:
         struct = json.load(f)
     # Display URLs for materialized file layers (response only;
-    # struct.json itself keeps bare relative file names).
+    # page.json itself keeps bare relative file names).
     for group, layer in _manga_layers(struct):
         source = layer.get("source") or {}
         if layer.get("kind") == "image" and source.get("type") == "file" \
                 and isinstance(source.get("file"), str) \
                 and _MANGA_FILE_RE.match(source["file"]):
             source["imageUrl"] = _file_url(
-                f"{'pages' if kind == 'page' else 'manga'}"
-                f"/{doc_id}/{group}/{source['file']}")
+                f"pages/{doc_id}/{group}/{source['file']}")
     composites = []
     for page in struct.get("pages") or []:
         for panel in (page or {}).get("panels") or []:
@@ -3379,55 +3308,34 @@ def _load_manga_like(args, kind="document"):
                 composites.append({
                     "panelId": pid,
                     "url": _file_url(
-                        f"{'pages' if kind == 'page' else 'manga'}"
-                        f"/{doc_id}/{pid}/composite.png"),
+                        f"pages/{doc_id}/{pid}/composite.png"),
                     "version": panel.get("contentVersion"),
                 })
     return {"ok": True, "document": struct, "composites": composites}
 
 
-def _act_load_manga_document(args):
-    return _load_manga_like(args, "document")
-
-
 def _act_load_archive_page(args):
-    return _load_manga_like(args, "page")
+    return _load_archive_page(args)
 
 
-def _delete_manga_like(doc_id, kind="document"):
-    doc_dir = _manga_doc_dir(doc_id, kind)
+def _delete_archive_page(doc_id):
+    doc_dir = _manga_doc_dir(doc_id)
     if not doc_dir or not os.path.isdir(doc_dir):
         return False
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    prefix = "page" if kind == "page" else "manga"
-    dest = os.path.join(_trash_dir(), f"{prefix}-{doc_id}-{stamp}")
+    dest = os.path.join(_trash_dir(), f"page-{doc_id}-{stamp}")
     os.makedirs(_trash_dir(), exist_ok=True)
     if os.path.exists(dest):
         dest = dest + "-" + str(int(time.time() * 1000) % 100000)
     shutil.move(doc_dir, dest)
-    if kind == "document":
-        with _DB_LOCK:
-            conn = _db()
-            try:
-                conn.execute(
-                    "DELETE FROM manga_documents WHERE id = ?",
-                    (doc_id,))
-                conn.commit()
-            finally:
-                conn.close()
     return True
 
-
-def _act_delete_manga_document(args):
-    if not _delete_manga_like(args.get("id"), "document"):
-        return {"ok": False, "error": "ドキュメントが見つかりません。"}
-    return {"ok": True, "deleted": 1}
 
 
 def _act_delete_archive_pages(args):
     deleted = 0
     for page_id in args.get("ids") or []:
-        if _delete_manga_like(page_id, "page"):
+        if _delete_archive_page(page_id):
             deleted += 1
     return {"ok": True, "deleted": deleted}
 
@@ -3582,7 +3490,7 @@ def _act_archive_image(args):
     }
     display = _make_display_jpeg(data)
     thumb = _make_display_jpeg(data, max_px=128, quality=80)
-    res = _save_manga_like({
+    res = _save_archive_page({
         "document": doc, "assets": [],
         "composites": [{
             "panelId": "panel-1",
@@ -3592,7 +3500,7 @@ def _act_archive_image(args):
         if display else None,
         "thumbBase64": base64.b64encode(thumb).decode("ascii")
         if thumb else None,
-    }, "page")
+    })
     if not res.get("ok"):
         return _save_image_response_fail(
             res.get("error") or "アーカイブできませんでした。")
@@ -3644,10 +3552,6 @@ ACTIONS = {
     "setCivitaiApiKey": _act_set_civitai_api_key,
     "civitaiVersions": _act_civitai_versions,
     "startCivitaiImport": _act_start_civitai_import,
-    "saveMangaDocument": _act_save_manga_document,
-    "listMangaDocuments": _act_list_manga_documents,
-    "loadMangaDocument": _act_load_manga_document,
-    "deleteMangaDocument": _act_delete_manga_document,
 }
 
 
