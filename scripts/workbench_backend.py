@@ -3446,7 +3446,7 @@ def _act_archive_image(args):
         page_id = page_id + "-" + str(int(time.time() * 1000) % 1000000)
     now_ms = int(time.time() * 1000)
     doc = {
-        "version": 1,
+        "version": 2,
         "id": page_id,
         "title": name,
         "storage": "page",
@@ -3466,7 +3466,7 @@ def _act_archive_image(args):
                         {"x": 0, "y": 0}, {"x": width, "y": 0},
                         {"x": width, "y": height},
                         {"x": 0, "y": height}],
-                    "style": "none",
+                    "style": "frameless",
                 },
                 "layers": [{
                     "id": "layer-1", "name": "画像",
