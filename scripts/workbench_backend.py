@@ -3446,7 +3446,9 @@ def _act_archive_image(args):
         page_id = page_id + "-" + str(int(time.time() * 1000) % 1000000)
     now_ms = int(time.time() * 1000)
     doc = {
-        "version": 2,
+        # Version 0 = manga JSON under development, no
+        # backward compatibility (keim 2026-12-26).
+        "version": 0,
         "id": page_id,
         "title": name,
         "storage": "page",
@@ -3469,8 +3471,8 @@ def _act_archive_image(args):
                     "style": "frameless",
                 },
                 # Derivable/default values omitted (keim
-                # 2026-12-26); the client migrates defaults
-                # back in on load.
+                # 2026-12-26 shorthand); the client expands
+                # defaults back in on load.
                 "layers": [{
                     "id": "layer-1", "name": "画像",
                     "contentVersion": 1, "kind": "image",
