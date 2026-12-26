@@ -3468,10 +3468,11 @@ def _act_archive_image(args):
                         {"x": 0, "y": height}],
                     "style": "frameless",
                 },
+                # Derivable/default values omitted (keim
+                # 2026-12-26); the client migrates defaults
+                # back in on load.
                 "layers": [{
                     "id": "layer-1", "name": "画像",
-                    "visible": True, "blend": "source-over",
-                    "alpha": 100, "outline": None,
                     "contentVersion": 1, "kind": "image",
                     "source": {"type": "server", "ref": {
                         "kind": source_kind, "id": source_id},
@@ -3480,7 +3481,6 @@ def _act_archive_image(args):
                     "naturalHeight": height,
                     "affine": {"a": 1, "b": 0, "c": 0, "d": 1,
                                "e": 0, "f": 0},
-                    "painted": True,
                 }],
                 "contentVersion": 1,
             }],
