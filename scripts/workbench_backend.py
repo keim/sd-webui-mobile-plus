@@ -3111,6 +3111,16 @@ def _save_archive_page(args):
                 "error": "アーカイブページは1ページのみ保存できます。"}
     if not doc_dir:
         return {"ok": False, "error": "ドキュメントIDが不正です。"}
+    # Overwrite save (keim 2026-12-27): overwrite requires
+    # the existing archive folder; a plain (new) save must
+    # not collide with one.
+    exists = os.path.isfile(os.path.join(doc_dir, "page.json"))
+    if args.get("overwrite") and not exists:
+        return {"ok": False,
+                "error": "上書き先のアーカイブが見つかりません。"}
+    if not args.get("overwrite") and exists:
+        return {"ok": False,
+                "error": "同じIDのアーカイブが既にあります。"}
     # Uploaded bytes keyed by (group, layer): dirty local assets
     # plus fallback blobs for vanished originals.
     uploads = {}
