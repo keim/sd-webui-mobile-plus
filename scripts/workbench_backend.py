@@ -3279,6 +3279,16 @@ def _save_archive_page(args):
             updated = _now_iso()
         finally:
             conn.close()
+    # A new archive page numbered by the save index (image
+    # archive / process archive / manga page archive, keim
+    # 2026-12-27) records the consumed index server-side, so
+    # a reload does not reissue it. Overwrite keeps the old
+    # counter and must not move the stored index backwards.
+    if not args.get("overwrite"):
+        counter = (doc.get("archive") or {}).get("counter")
+        if isinstance(counter, int) and not isinstance(counter, bool) \
+                and counter >= 0:
+            _store_save_index(counter)
     return {"ok": True, "docId": doc_id, "pageId": doc_id,
             "savedAt": updated,
             "copied": copied, "uploaded": uploaded}
@@ -3391,7 +3401,11 @@ def _act_list_archive_pages(args):
                 "sourceId": archive.get("sourceId"),
                 "prompt": params.get("prompt"),
                 "generationPrompt": params.get("generationPrompt"),
-                "model": params.get("model"),
+                # sourceKind "page" (manga page archive, keim
+                # 2026-12-27) shows "page" in the model column.
+                "model": "page"
+                if archive.get("sourceKind") == "page"
+                else params.get("model"),
             })
     items.sort(key=lambda it: str(it.get("updatedAt") or ""),
                reverse=True)
