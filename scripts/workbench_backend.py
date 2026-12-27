@@ -1,6 +1,6 @@
 """Workbench actions backend for the Mobile+ extension.
 
-Implements the workbench action contract (46 client-facing
+Implements the workbench action contract (44 client-facing
 actions) directly inside Forge's FastAPI app:
 
   POST /mobileplus/api/<action>   the action's args as the JSON body
@@ -3535,6 +3535,89 @@ def _act_archive_image(args):
             "counter": counter, "seed": seed, "pageId": page_id}
 
 
+# Stamp patterns (keim 2026-12-28): white single-color
+# alpha PNGs kept server-side under files/stamps/. The
+# nine bundled defaults (extension stamps/ folder) are
+# seeded there on first list; uploads add more. A stamp
+# layer records only the pattern id; the PNG is served
+# through the ordinary files route.
+_STAMP_DEFAULTS = [
+    "star", "heart", "circle", "square", "triangle",
+    "flower", "note", "sparkle", "arrow",
+]
+
+
+def _stamp_pattern_view(pattern_id, path):
+    width = height = 256
+    try:
+        from PIL import Image
+
+        with Image.open(path) as img:
+            width, height = img.size
+    except Exception:  # noqa: BLE001 - dimensions best-effort
+        pass
+    return {
+        "id": pattern_id,
+        "name": pattern_id,
+        "imageUrl": _file_url(f"stamps/{pattern_id}.png"),
+        "width": width,
+        "height": height,
+    }
+
+
+def _seed_stamp_defaults():
+    root = _STATE.get("root")
+    if not root:
+        return
+    src_dir = os.path.join(root, "stamps")
+    for name in _STAMP_DEFAULTS:
+        key = f"stamps/{name}.png"
+        dest = _file_path(key)
+        if dest and not os.path.isfile(dest):
+            src = os.path.join(src_dir, f"{name}.png")
+            if os.path.isfile(src):
+                with open(src, "rb") as f:
+                    _write_file(key, f.read())
+
+
+def _act_list_stamp_patterns(args):
+    _seed_stamp_defaults()
+    stamps_dir = _file_path("stamps")
+    ids = []
+    if stamps_dir and os.path.isdir(stamps_dir):
+        ids = [
+            fn[:-4] for fn in os.listdir(stamps_dir)
+            if fn.endswith(".png")
+        ]
+    # Defaults first in their fixed order, then uploads by
+    # name (upload ids carry a timestamp, so name order is
+    # chronological).
+    ordered = [n for n in _STAMP_DEFAULTS if n in ids]
+    ordered += sorted(n for n in ids if n not in _STAMP_DEFAULTS)
+    return {"patterns": [
+        _stamp_pattern_view(n, _file_path(f"stamps/{n}.png"))
+        for n in ordered
+    ]}
+
+
+def _act_upload_stamp_pattern(args):
+    def fail(error):
+        return {"ok": False, "error": error, "pattern": None}
+
+    data = _decode_base64_image(args.get("dataBase64"))
+    if data is None or not data.startswith(PNG_SIG):
+        return fail("スタンプパターンはPNGで指定してください。")
+    if len(data) > 5 * 1024 * 1024:
+        return fail("画像が大きすぎます（5 MB まで）。")
+    _seed_stamp_defaults()
+    stamp = format(int(time.time() * 1000), "x")
+    suffix = hashlib.sha1(data).hexdigest()[:6]
+    pattern_id = f"upload-{stamp}-{suffix}"
+    path = _write_file(f"stamps/{pattern_id}.png", data)
+    return {"ok": True, "error": None,
+            "pattern": _stamp_pattern_view(pattern_id, path)}
+
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -3578,6 +3661,8 @@ ACTIONS = {
     "setCivitaiApiKey": _act_set_civitai_api_key,
     "civitaiVersions": _act_civitai_versions,
     "startCivitaiImport": _act_start_civitai_import,
+    "listStampPatterns": _act_list_stamp_patterns,
+    "uploadStampPattern": _act_upload_stamp_pattern,
 }
 
 
