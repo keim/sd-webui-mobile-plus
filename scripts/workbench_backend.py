@@ -3536,7 +3536,9 @@ def _act_archive_image(args):
 
 
 # Stamp patterns (keim 2026-12-28): white single-color
-# alpha PNGs kept server-side under files/stamps/. The
+# alpha PNGs kept server-side under files/stamps/;
+# uploads (alpha PNG, grayscale PNG/JPG) are converted
+# to that stored form on upload. The
 # nine bundled defaults (extension stamps/ folder) are
 # seeded there on first list; uploads add more. A stamp
 # layer records only the pattern id; the PNG is served
@@ -3615,20 +3617,62 @@ def _act_list_stamp_patterns(args):
     ]}
 
 
+def _convert_stamp_pattern(data):
+    """Normalize an uploaded stamp pattern (keim 2026-12-28)
+    to the stored form: a white single-color RGBA PNG whose
+    alpha carries the figure, so tinting is a plain multiply
+    of the stamp color over white.
+
+    - An image with effective alpha (some pixel below 255)
+      keeps its alpha; the RGB is whitened.
+    - An image without effective alpha (grayscale/color PNG
+      or JPEG) maps luminance to alpha inverted: black is
+      opaque, white is transparent, mid gray is translucent
+      -- the white-ground black-figure source form.
+    Returns PNG bytes, or None when undecodable."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            alpha = None
+            if img.mode in ("RGBA", "LA") or (
+                    img.mode == "P" and "transparency" in img.info):
+                channel = img.convert("RGBA").getchannel("A")
+                if channel.getextrema()[0] < 255:
+                    alpha = channel
+            if alpha is None:
+                alpha = img.convert("L").point(
+                    lambda v: 255 - v)
+            out = Image.new("RGBA", img.size, (255, 255, 255, 0))
+            out.putalpha(alpha)
+            buf = io.BytesIO()
+            out.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:  # noqa: BLE001 - undecodable upload
+        return None
+
+
 def _act_upload_stamp_pattern(args):
     def fail(error):
         return {"ok": False, "error": error, "pattern": None}
 
     data = _decode_base64_image(args.get("dataBase64"))
-    if data is None or not data.startswith(PNG_SIG):
-        return fail("スタンプパターンはPNGで指定してください。")
+    if data is None or not (
+            data.startswith(PNG_SIG)
+            or data.startswith(JPEG_SIG)):
+        return fail(
+            "スタンプパターンはPNGかJPGで指定してください。")
     if len(data) > 5 * 1024 * 1024:
         return fail("画像が大きすぎます（5 MB まで）。")
+    converted = _convert_stamp_pattern(data)
+    if converted is None:
+        return fail("スタンプパターンを読み取れませんでした。")
     _seed_stamp_defaults()
     stamp = format(int(time.time() * 1000), "x")
-    suffix = hashlib.sha1(data).hexdigest()[:6]
+    suffix = hashlib.sha1(converted).hexdigest()[:6]
     pattern_id = f"upload-{stamp}-{suffix}"
-    path = _write_file(f"stamps/{pattern_id}.png", data)
+    path = _write_file(f"stamps/{pattern_id}.png", converted)
     return {"ok": True, "error": None,
             "pattern": _stamp_pattern_view(pattern_id, path)}
 
