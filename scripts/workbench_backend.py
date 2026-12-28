@@ -1,6 +1,6 @@
 """Workbench actions backend for the Mobile+ extension.
 
-Implements the workbench action contract (44 client-facing
+Implements the workbench action contract (45 client-facing
 actions) directly inside Forge's FastAPI app:
 
   POST /mobileplus/api/<action>   the action's args as the JSON body
@@ -3569,15 +3569,30 @@ def _seed_stamp_defaults():
     root = _STATE.get("root")
     if not root:
         return
-    src_dir = os.path.join(root, "stamps")
-    for name in _STAMP_DEFAULTS:
-        key = f"stamps/{name}.png"
-        dest = _file_path(key)
-        if dest and not os.path.isfile(dest):
-            src = os.path.join(src_dir, f"{name}.png")
-            if os.path.isfile(src):
-                with open(src, "rb") as f:
-                    _write_file(key, f.read())
+    # Seed only once (keim 2026-12-28): after the list pane
+    # gained stamp management, a deleted bundled default
+    # must stay deleted instead of resurrecting on the next
+    # list. The marker records that seeding already ran.
+    # An existing install (some defaults present, no marker)
+    # only gains the marker, preserving earlier deletions.
+    marker = _file_path("stamps/.seeded")
+    if marker and os.path.isfile(marker):
+        return
+    existing = any(
+        (lambda d: d and os.path.isfile(d))(
+            _file_path(f"stamps/{name}.png"))
+        for name in _STAMP_DEFAULTS)
+    if not existing:
+        src_dir = os.path.join(root, "stamps")
+        for name in _STAMP_DEFAULTS:
+            key = f"stamps/{name}.png"
+            dest = _file_path(key)
+            if dest and not os.path.isfile(dest):
+                src = os.path.join(src_dir, f"{name}.png")
+                if os.path.isfile(src):
+                    with open(src, "rb") as f:
+                        _write_file(key, f.read())
+    _write_file("stamps/.seeded", b"1")
 
 
 def _act_list_stamp_patterns(args):
@@ -3616,6 +3631,36 @@ def _act_upload_stamp_pattern(args):
     path = _write_file(f"stamps/{pattern_id}.png", data)
     return {"ok": True, "error": None,
             "pattern": _stamp_pattern_view(pattern_id, path)}
+
+
+def _act_delete_stamp_patterns(args):
+    """Move stamp patterns to the trash (keim 2026-12-28),
+    like jobs/uploads: restore from the trash list puts the
+    PNG back under files/stamps/, so a manga page that
+    references the pattern works again after a restore."""
+    _seed_stamp_defaults()
+    deleted = 0
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            for raw in args.get("ids") or []:
+                pattern_id = str(raw)
+                if not re.fullmatch(
+                        r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}",
+                        pattern_id):
+                    continue
+                key = f"stamps/{pattern_id}.png"
+                path = _file_path(key)
+                if not path or not os.path.isfile(path):
+                    continue
+                _move_to_trash(
+                    conn, "stamp", {"id": pattern_id},
+                    f"{pattern_id}.png", None, [key])
+                deleted += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "deleted": deleted}
 
 
 ACTIONS = {
@@ -3663,6 +3708,7 @@ ACTIONS = {
     "startCivitaiImport": _act_start_civitai_import,
     "listStampPatterns": _act_list_stamp_patterns,
     "uploadStampPattern": _act_upload_stamp_pattern,
+    "deleteStampPatterns": _act_delete_stamp_patterns,
 }
 
 
