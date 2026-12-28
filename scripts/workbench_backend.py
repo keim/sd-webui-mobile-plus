@@ -3041,6 +3041,10 @@ def _act_start_civitai_import(args):
 _MANGA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _MANGA_FILE_RE = re.compile(
     r"^layer-[A-Za-z0-9][A-Za-z0-9_-]*\.(png|jpg|jpeg|webp)$")
+# Archive-materialized stamp pattern copy (keim 2026-12-28):
+# stamp-<layerId>.png inside the panel group folder.
+_MANGA_STAMP_FILE_RE = re.compile(
+    r"^stamp-[A-Za-z0-9][A-Za-z0-9_-]*\.png$")
 
 
 def _pages_root():
@@ -3146,6 +3150,7 @@ def _save_archive_page(args):
     struct = json.loads(json.dumps(doc))
     referenced = {}  # group -> set of file names kept
     copied, uploaded, missing = [], [], []
+    stamp_files = []  # materialized stamp copies (keim 2026-12-28)
     with _DB_LOCK:
         conn = _db()
         try:
@@ -3165,6 +3170,92 @@ def _save_archive_page(args):
                 if page.get("pageLayers"):
                     referenced.setdefault("_page", set())
             for group, layer in _manga_layers(struct):
+                if layer.get("kind") == "stamp":
+                    # Stamp pattern copy (keim 2026-12-28):
+                    # the pattern PNG is copied into the
+                    # archive panel folder as
+                    # stamp-<layerId>.png and page.json
+                    # records patternFile, so deleting the
+                    # global files/stamps/ pattern no longer
+                    # breaks the archived page.
+                    layer_id = layer.get("id")
+                    pattern_id = layer.get("patternId")
+                    if (not isinstance(group, str)
+                            or (group != "_page"
+                                and not _MANGA_ID_RE.match(group))
+                            or not isinstance(layer_id, str)
+                            or not _MANGA_ID_RE.match(layer_id)
+                            or not isinstance(pattern_id, str)
+                            or not _MANGA_ID_RE.match(pattern_id)):
+                        return {"ok": False,
+                                "error": "コマ／レイヤーIDが不正です。"}
+                    name = f"stamp-{layer_id}.png"
+                    dest = os.path.join(doc_dir, group, name)
+                    blob = uploads.get((group, layer_id))
+                    pattern_file = layer.get("patternFile")
+                    if blob is not None:
+                        plan.append((dest, None, blob))
+                        uploaded.append(layer_id)
+                    elif pattern_file:
+                        if not isinstance(pattern_file, str) \
+                                or not _MANGA_STAMP_FILE_RE.match(
+                                    pattern_file):
+                            return {"ok": False,
+                                    "error": "資産参照が不正です。"}
+                        # The copy may sit in this panel
+                        # folder (overwrite) or another panel
+                        # folder of the same archive (an
+                        # archived stamp selected into a
+                        # different panel).
+                        found = None
+                        own = os.path.join(
+                            doc_dir, group, pattern_file)
+                        if os.path.isfile(own):
+                            found = own
+                        elif os.path.isdir(doc_dir):
+                            for entry in sorted(os.listdir(doc_dir)):
+                                cand = os.path.join(
+                                    doc_dir, entry, pattern_file)
+                                if os.path.isfile(cand):
+                                    found = cand
+                                    break
+                        if found:
+                            plan.append((dest, found, None))
+                            copied.append(layer_id)
+                        else:
+                            # Fresh archive folder (別名で
+                            # 保存): the client uploads the
+                            # copy bytes on the missing
+                            # roundtrip.
+                            missing.append({
+                                "panelId": group,
+                                "layerId": layer_id,
+                                "ref": pattern_id})
+                            continue
+                    else:
+                        # Bundled defaults seed on first list;
+                        # a save may reach here first.
+                        _seed_stamp_defaults()
+                        global_path = _file_path(
+                            f"stamps/{pattern_id}.png")
+                        if global_path and os.path.isfile(global_path):
+                            plan.append((dest, global_path, None))
+                            copied.append(layer_id)
+                        else:
+                            missing.append({
+                                "panelId": group,
+                                "layerId": layer_id,
+                                "ref": pattern_id})
+                            continue
+                    layer["patternFile"] = name
+                    layer.pop("patternUrl", None)
+                    referenced.setdefault(group, set()).add(name)
+                    stamp_files.append({
+                        "panelId": group, "layerId": layer_id,
+                        "file": name,
+                        "url": _file_url(
+                            f"pages/{doc_id}/{group}/{name}")})
+                    continue
                 if layer.get("kind") != "image":
                     continue
                 layer_id = layer.get("id")
@@ -3270,7 +3361,8 @@ def _save_archive_page(args):
                         shutil.rmtree(group_dir, ignore_errors=True)
                         continue
                     for name in os.listdir(group_dir):
-                        if name.startswith("layer-") \
+                        if (name.startswith("layer-")
+                                or name.startswith("stamp-")) \
                                 and name not in keep:
                             try:
                                 os.remove(os.path.join(group_dir, name))
@@ -3291,7 +3383,8 @@ def _save_archive_page(args):
             _store_save_index(counter)
     return {"ok": True, "docId": doc_id, "pageId": doc_id,
             "savedAt": updated,
-            "copied": copied, "uploaded": uploaded}
+            "copied": copied, "uploaded": uploaded,
+            "stampFiles": stamp_files}
 
 
 def _act_save_archive_page(args):
@@ -3318,6 +3411,11 @@ def _load_archive_page(args):
                 and _MANGA_FILE_RE.match(source["file"]):
             source["imageUrl"] = _file_url(
                 f"pages/{doc_id}/{group}/{source['file']}")
+        if layer.get("kind") == "stamp" \
+                and isinstance(layer.get("patternFile"), str) \
+                and _MANGA_STAMP_FILE_RE.match(layer["patternFile"]):
+            layer["patternUrl"] = _file_url(
+                f"pages/{doc_id}/{group}/{layer['patternFile']}")
     composites = []
     for page in struct.get("pages") or []:
         for panel in (page or {}).get("panels") or []:
@@ -3541,8 +3639,10 @@ def _act_archive_image(args):
 # to that stored form on upload. The
 # nine bundled defaults (extension stamps/ folder) are
 # seeded there on first list; uploads add more. A stamp
-# layer records only the pattern id; the PNG is served
-# through the ordinary files route.
+# layer records the pattern id, and at archive save the
+# PNG is copied into the archive folder (patternFile,
+# keim 2026-12-28); both are served through the ordinary
+# files route.
 _STAMP_DEFAULTS = [
     "star", "heart", "circle", "square", "triangle",
     "flower", "note", "sparkle", "arrow",
