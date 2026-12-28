@@ -1,6 +1,6 @@
 """Workbench actions backend for the Mobile+ extension.
 
-Implements the workbench action contract (45 client-facing
+Implements the workbench action contract (49 client-facing
 actions) directly inside Forge's FastAPI app:
 
   POST /mobileplus/api/<action>   the action's args as the JSON body
@@ -3848,6 +3848,223 @@ def _act_delete_stamp_patterns(args):
     return {"ok": True, "deleted": deleted}
 
 
+
+# Fonts (keim 2026-12-28): font files kept server-side
+# under files/fonts/, managed from the settings pane's
+# フォント tab (list / URL import / upload / uninstall),
+# like stamp patterns. The family name comes from the
+# font's own name table (TTF/OTF/WOFF; WOFF2 falls back
+# to the CSS family or the file name). Import accepts a
+# direct font-file URL or a Google Fonts CSS URL; a CSS
+# with unicode-range subsets is re-fetched with a legacy
+# UA so Google serves one whole TTF instead of many
+# woff2 subsets.
+_FONT_MAGICS = [
+    (b"\x00\x01\x00\x00", "ttf"), (b"true", "ttf"),
+    (b"OTTO", "otf"), (b"wOFF", "woff"), (b"wOF2", "woff2"),
+    (b"ttcf", "ttc"),
+]
+_FONT_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _font_ext(data):
+    for magic, ext in _FONT_MAGICS:
+        if data.startswith(magic):
+            return ext
+    return None
+
+
+def _font_name_table(data):
+    """Raw name-table bytes from TTF/OTF/TTC/WOFF data."""
+    try:
+        import struct
+
+        base = 0
+        if data.startswith(b"ttcf"):
+            base = struct.unpack(">I", data[12:16])[0]
+        if data.startswith(b"wOFF"):
+            num = struct.unpack(">H", data[12:14])[0]
+            for i in range(num):
+                off = 44 + i * 20
+                tag = data[off:off + 4]
+                if tag != b"name":
+                    continue
+                toff, clen, olen = struct.unpack(
+                    ">III", data[off + 4:off + 16])
+                raw = data[toff:toff + clen]
+                return raw if clen == olen else zlib.decompress(raw)
+            return None
+        num = struct.unpack(">H", data[base + 4:base + 6])[0]
+        for i in range(num):
+            off = base + 12 + i * 16
+            if data[off:off + 4] != b"name":
+                continue
+            toff, tlen = struct.unpack(">II", data[off + 8:off + 16])
+            return data[toff:toff + tlen]
+    except Exception:  # noqa: BLE001 - name is best-effort
+        pass
+    return None
+
+
+def _font_family_name(data, fallback=None):
+    """Family name from the name table: typographic family
+    (16) over family (1), Japanese over English records."""
+    table = _font_name_table(data)
+    if table:
+        try:
+            import struct
+
+            count, storage = struct.unpack(">HH", table[2:6])
+            best = None  # (score, text)
+            for i in range(count):
+                off = 6 + i * 12
+                platform, _enc, lang, nid, length, noff = \
+                    struct.unpack(">HHHHHH", table[off:off + 12])
+                if nid not in (1, 16):
+                    continue
+                raw = table[storage + noff:storage + noff + length]
+                try:
+                    text = raw.decode(
+                        "utf-16-be" if platform in (0, 3)
+                        else "mac-roman").strip()
+                except Exception:  # noqa: BLE001
+                    continue
+                if not text:
+                    continue
+                score = (0 if nid == 16 else 2) + \
+                    (0 if lang == 0x411 else
+                     1 if lang in (0x409, 0) else 3)
+                if best is None or score < best[0]:
+                    best = (score, text)
+            if best:
+                return best[1]
+        except Exception:  # noqa: BLE001 - name best-effort
+            pass
+    return fallback
+
+
+def _font_view(file_name, path):
+    size = os.path.getsize(path) if path and os.path.isfile(path) else 0
+    name = None
+    try:
+        with open(path, "rb") as f:
+            name = _font_family_name(f.read())
+    except Exception:  # noqa: BLE001
+        pass
+    stem = file_name.rsplit(".", 1)[0]
+    return {
+        "id": stem,
+        "name": name or stem,
+        "fileName": file_name,
+        "size": size,
+        "fontUrl": _file_url(f"fonts/{file_name}"),
+    }
+
+
+def _store_font(data, fallback_name=None):
+    ext = _font_ext(data)
+    if not ext:
+        return None, "フォントファイル（TTF/OTF/WOFF/WOFF2）ではありません。"
+    if len(data) > _FONT_MAX_BYTES:
+        return None, "フォントが大きすぎます（50 MB まで）。"
+    family = _font_family_name(data, fallback_name)
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", family or "").strip("-").lower()
+    suffix = hashlib.sha1(data).hexdigest()[:6]
+    file_name = f"{slug or 'font'}-{suffix}.{ext}"
+    path = _write_file(f"fonts/{file_name}", data)
+    view = _font_view(file_name, path)
+    if family:
+        view["name"] = family
+    return view, None
+
+
+def _act_list_fonts(args):
+    fonts_dir = _file_path("fonts")
+    views = []
+    if fonts_dir and os.path.isdir(fonts_dir):
+        for fn in sorted(os.listdir(fonts_dir)):
+            if fn.rsplit(".", 1)[-1].lower() in \
+                    ("ttf", "otf", "woff", "woff2", "ttc"):
+                views.append(_font_view(fn, os.path.join(fonts_dir, fn)))
+    views.sort(key=lambda v: v["name"].lower())
+    return {"fonts": views}
+
+
+def _act_upload_font(args):
+    data = _decode_base64_image(args.get("dataBase64"))
+    if data is None:
+        return {"ok": False, "error": "フォントを読み取れませんでした。",
+                "font": None}
+    fallback = os.path.splitext(
+        os.path.basename(str(args.get("fileName") or "")))[0] or None
+    view, error = _store_font(data, fallback)
+    return {"ok": view is not None, "error": error, "font": view}
+
+
+def _fetch_url(url, legacy_ua=False):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/4.0" if legacy_ua else
+        "Mozilla/5.0 (compatible; MobilePlus/1.0)",
+    })
+    with urllib.request.urlopen(req, timeout=60) as res:
+        return res.read(_FONT_MAX_BYTES + 1), \
+            res.headers.get_content_type()
+
+
+def _act_import_font_url(args):
+    def fail(error):
+        return {"ok": False, "error": error, "font": None}
+
+    url = str(args.get("url") or "").strip()
+    if not re.match(r"https?://", url):
+        return fail("フォントのURLを指定してください。")
+    try:
+        data, ctype = _fetch_url(url)
+    except Exception as e:  # noqa: BLE001 - report to client
+        return fail(f"ダウンロードに失敗しました: {e}")
+    if _font_ext(data):
+        fallback = os.path.splitext(
+            os.path.basename(url.split("?")[0]))[0] or None
+        view, error = _store_font(data, fallback)
+        return {"ok": view is not None, "error": error, "font": view}
+    # Google Fonts CSS: family + src urls. Subset CSS
+    # (unicode-range, many woff2) is re-fetched with a
+    # legacy UA to get one whole TTF.
+    css = data.decode("utf-8", "replace")
+    family_m = re.search(r"font-family:\s*'([^']+)'", css)
+    family = family_m.group(1) if family_m else None
+    if "unicode-range" in css:
+        try:
+            data, _ = _fetch_url(url, legacy_ua=True)
+            css = data.decode("utf-8", "replace")
+            family_m = re.search(r"font-family:\s*'([^']+)'", css)
+            family = family_m.group(1) if family_m else family
+        except Exception:  # noqa: BLE001 - fall through
+            pass
+    srcs = re.findall(r"url\((https?://[^)]+)\)", css)
+    if not srcs:
+        return fail("URLからフォントを取得できませんでした。")
+    try:
+        data, _ = _fetch_url(srcs[0])
+    except Exception as e:  # noqa: BLE001
+        return fail(f"ダウンロードに失敗しました: {e}")
+    view, error = _store_font(data, family)
+    return {"ok": view is not None, "error": error, "font": view}
+
+
+def _act_delete_font(args):
+    """Uninstall: delete the file outright, like model
+    files (keim 2026-12-28)."""
+    file_name = os.path.basename(str(args.get("fileName") or ""))
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,191}", file_name):
+        return {"ok": False, "error": "フォント名が不正です。"}
+    path = _file_path(f"fonts/{file_name}")
+    if not path or not os.path.isfile(path):
+        return {"ok": False, "error": "フォントが見つかりません。"}
+    os.remove(path)
+    return {"ok": True, "error": None}
+
+
 ACTIONS = {
     "getWordDictionary": _act_get_word_dictionary,
     "getTextSnippets": _act_get_text_snippets,
@@ -3894,6 +4111,10 @@ ACTIONS = {
     "listStampPatterns": _act_list_stamp_patterns,
     "uploadStampPattern": _act_upload_stamp_pattern,
     "deleteStampPatterns": _act_delete_stamp_patterns,
+    "listFonts": _act_list_fonts,
+    "uploadFont": _act_upload_font,
+    "importFontUrl": _act_import_font_url,
+    "deleteFont": _act_delete_font,
 }
 
 
