@@ -1,6 +1,6 @@
 """Workbench actions backend for the Mobile+ extension.
 
-Implements the workbench action contract (49 client-facing
+Implements the workbench action contract (50 client-facing
 actions) directly inside Forge's FastAPI app:
 
   POST /mobileplus/api/<action>   the action's args as the JSON body
@@ -3258,8 +3258,10 @@ def _save_archive_page(args):
                             # Bundled defaults seed on first
                             # list; a save may reach here first.
                             _seed_stamp_defaults()
-                            global_path = _file_path(
-                                f"stamps/{pattern_id}.png")
+                            global_key = _find_stamp_key(pattern_id)
+                            global_path = (
+                                _file_path(global_key)
+                                if global_key else None)
                             if global_path and os.path.isfile(
                                     global_path):
                                 plan.append(
@@ -3675,7 +3677,13 @@ def _act_archive_image(args):
 
 
 # Stamp patterns (keim 2026-12-28): white single-color
-# alpha PNGs kept server-side under files/stamps/;
+# alpha PNGs kept server-side under files/stamps/, with
+# one level of folders (keim 2026-12-29):
+# files/stamps/<folder>/<id>.png, root files directly
+# under files/stamps/. The pattern id is the basename and
+# does not change when a pattern moves between folders,
+# so layer references survive a move; the folder rides on
+# the list view only.
 # uploads (alpha PNG, grayscale PNG/JPG) are converted
 # to that stored form on upload. The
 # five bundled defaults (extension stamps/ folder) are
@@ -3694,7 +3702,56 @@ _STAMP_DEFAULTS = [
 _STAMP_REMOVED_DEFAULTS = ["heart", "square", "triangle", "arrow"]
 
 
-def _stamp_pattern_view(pattern_id, path):
+def _stamp_folder_name(raw):
+    """Validate a stamp folder name (keim 2026-12-29): one
+    level only. "" is the root; anything else is a single
+    directory name (Japanese allowed, no separators or
+    leading dot). Returns the name, or None when invalid."""
+    if raw is None:
+        return ""
+    name = str(raw).strip()
+    if not name:
+        return ""
+    if len(name) > 64 or name.startswith("."):
+        return None
+    if any(c in name for c in '/\\:*?"<>|') or any(
+            ord(c) < 32 for c in name):
+        return None
+    return name
+
+
+def _stamp_key(pattern_id, folder):
+    return (f"stamps/{folder}/{pattern_id}.png" if folder
+            else f"stamps/{pattern_id}.png")
+
+
+def _stamp_folders():
+    """Folder names under files/stamps/ (one level, sorted;
+    empty folders included)."""
+    stamps_dir = _file_path("stamps")
+    if not stamps_dir or not os.path.isdir(stamps_dir):
+        return []
+    return sorted(
+        fn for fn in os.listdir(stamps_dir)
+        if not fn.startswith(".")
+        and os.path.isdir(os.path.join(stamps_dir, fn)))
+
+
+def _find_stamp_key(pattern_id):
+    """The files/ key of a global pattern, root first, then
+    folders in name order; None when absent."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}",
+                        pattern_id or ""):
+        return None
+    for folder in [""] + _stamp_folders():
+        key = _stamp_key(pattern_id, folder)
+        path = _file_path(key)
+        if path and os.path.isfile(path):
+            return key
+    return None
+
+
+def _stamp_pattern_view(pattern_id, folder, path):
     width = height = 256
     try:
         from PIL import Image
@@ -3706,7 +3763,8 @@ def _stamp_pattern_view(pattern_id, path):
     return {
         "id": pattern_id,
         "name": pattern_id,
-        "imageUrl": _file_url(f"stamps/{pattern_id}.png"),
+        "folder": folder,
+        "imageUrl": _file_url(_stamp_key(pattern_id, folder)),
         "width": width,
         "height": height,
     }
@@ -3748,22 +3806,30 @@ def _seed_stamp_defaults():
 
 def _act_list_stamp_patterns(args):
     _seed_stamp_defaults()
-    stamps_dir = _file_path("stamps")
-    ids = []
-    if stamps_dir and os.path.isdir(stamps_dir):
-        ids = [
-            fn[:-4] for fn in os.listdir(stamps_dir)
-            if fn.endswith(".png")
+    folders = _stamp_folders()
+    patterns = []
+    for folder in [""] + folders:
+        stamps_dir = _file_path(
+            f"stamps/{folder}" if folder else "stamps")
+        ids = []
+        if stamps_dir and os.path.isdir(stamps_dir):
+            ids = [
+                fn[:-4] for fn in os.listdir(stamps_dir)
+                if fn.endswith(".png")
+                and os.path.isfile(os.path.join(stamps_dir, fn))
+            ]
+        # Defaults first in their fixed order, then uploads
+        # by name (upload ids carry a timestamp, so name
+        # order is chronological).
+        ordered = [n for n in _STAMP_DEFAULTS if n in ids]
+        ordered += sorted(
+            n for n in ids if n not in _STAMP_DEFAULTS)
+        patterns += [
+            _stamp_pattern_view(
+                n, folder, _file_path(_stamp_key(n, folder)))
+            for n in ordered
         ]
-    # Defaults first in their fixed order, then uploads by
-    # name (upload ids carry a timestamp, so name order is
-    # chronological).
-    ordered = [n for n in _STAMP_DEFAULTS if n in ids]
-    ordered += sorted(n for n in ids if n not in _STAMP_DEFAULTS)
-    return {"patterns": [
-        _stamp_pattern_view(n, _file_path(f"stamps/{n}.png"))
-        for n in ordered
-    ]}
+    return {"patterns": patterns, "folders": folders}
 
 
 def _convert_stamp_pattern(data):
@@ -3817,13 +3883,18 @@ def _act_upload_stamp_pattern(args):
     converted = _convert_stamp_pattern(data)
     if converted is None:
         return fail("スタンプパターンを読み取れませんでした。")
+    # Upload into the folder being shown (keim 2026-12-29).
+    folder = _stamp_folder_name(args.get("folder"))
+    if folder is None:
+        return fail("フォルダ名が不正です。")
     _seed_stamp_defaults()
     stamp = format(int(time.time() * 1000), "x")
     suffix = hashlib.sha1(converted).hexdigest()[:6]
     pattern_id = f"upload-{stamp}-{suffix}"
-    path = _write_file(f"stamps/{pattern_id}.png", converted)
+    path = _write_file(_stamp_key(pattern_id, folder), converted)
     return {"ok": True, "error": None,
-            "pattern": _stamp_pattern_view(pattern_id, path)}
+            "pattern": _stamp_pattern_view(
+                pattern_id, folder, path)}
 
 
 def _act_delete_stamp_patterns(args):
@@ -3838,13 +3909,11 @@ def _act_delete_stamp_patterns(args):
         try:
             for raw in args.get("ids") or []:
                 pattern_id = str(raw)
-                if not re.fullmatch(
-                        r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}",
-                        pattern_id):
-                    continue
-                key = f"stamps/{pattern_id}.png"
-                path = _file_path(key)
-                if not path or not os.path.isfile(path):
+                # The trash payload records the full key, so
+                # a restore puts the pattern back into the
+                # folder it was deleted from.
+                key = _find_stamp_key(pattern_id)
+                if not key:
                     continue
                 _move_to_trash(
                     conn, "stamp", {"id": pattern_id},
@@ -3854,6 +3923,41 @@ def _act_delete_stamp_patterns(args):
         finally:
             conn.close()
     return {"ok": True, "deleted": deleted}
+
+
+def _act_move_stamp_patterns(args):
+    """Move stamp patterns into a folder (keim 2026-12-29):
+    folder "" is the root, a new name creates the folder.
+    The pattern id (basename) is unchanged, so layers
+    referencing it keep working."""
+    folder = _stamp_folder_name(args.get("folder"))
+    if folder is None:
+        return {"ok": False, "error": "フォルダ名が不正です。",
+                "moved": 0, "folder": ""}
+    _seed_stamp_defaults()
+    dest_dir = _file_path(f"stamps/{folder}" if folder else "stamps")
+    if dest_dir:
+        os.makedirs(dest_dir, exist_ok=True)
+    moved = 0
+    for raw in args.get("ids") or []:
+        pattern_id = str(raw)
+        key = _find_stamp_key(pattern_id)
+        if not key:
+            continue
+        dest_key = _stamp_key(pattern_id, folder)
+        if key == dest_key:
+            continue
+        src = _file_path(key)
+        dest = _file_path(dest_key)
+        if not src or not dest or os.path.isfile(dest):
+            continue
+        try:
+            os.replace(src, dest)
+            moved += 1
+        except OSError:
+            pass
+    return {"ok": True, "error": None,
+            "moved": moved, "folder": folder}
 
 
 
@@ -4119,6 +4223,7 @@ ACTIONS = {
     "listStampPatterns": _act_list_stamp_patterns,
     "uploadStampPattern": _act_upload_stamp_pattern,
     "deleteStampPatterns": _act_delete_stamp_patterns,
+    "moveStampPatterns": _act_move_stamp_patterns,
     "listFonts": _act_list_fonts,
     "uploadFont": _act_upload_font,
     "importFontUrl": _act_import_font_url,
