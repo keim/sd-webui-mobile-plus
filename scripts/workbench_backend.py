@@ -3678,16 +3678,20 @@ def _act_archive_image(args):
 # alpha PNGs kept server-side under files/stamps/;
 # uploads (alpha PNG, grayscale PNG/JPG) are converted
 # to that stored form on upload. The
-# nine bundled defaults (extension stamps/ folder) are
+# five bundled defaults (extension stamps/ folder) are
 # seeded there on first list; uploads add more. A stamp
 # layer records the pattern id, and at archive save the
 # PNG is copied into the archive folder (patternFile,
 # keim 2026-12-28); both are served through the ordinary
 # files route.
 _STAMP_DEFAULTS = [
-    "star", "heart", "circle", "square", "triangle",
-    "flower", "note", "sparkle", "arrow",
+    "star", "circle", "flower", "note", "sparkle",
 ]
+# Defaults dropped from the bundled set (keim 2026-12-29):
+# already-seeded copies are removed on list so they leave
+# the default set in existing installs too. Upload ids are
+# upload-* shaped, so these names can only be seeded copies.
+_STAMP_REMOVED_DEFAULTS = ["heart", "square", "triangle", "arrow"]
 
 
 def _stamp_pattern_view(pattern_id, path):
@@ -3718,6 +3722,10 @@ def _seed_stamp_defaults():
     # list. The marker records that seeding already ran.
     # An existing install (some defaults present, no marker)
     # only gains the marker, preserving earlier deletions.
+    for name in _STAMP_REMOVED_DEFAULTS:
+        path = _file_path(f"stamps/{name}.png")
+        if path and os.path.isfile(path):
+            os.remove(path)
     marker = _file_path("stamps/.seeded")
     if marker and os.path.isfile(marker):
         return
