@@ -1925,8 +1925,10 @@ def _act_create_edited_job(args):
             # as RGB like before.
             layer = Image.open(
                 io.BytesIO(base64.b64decode(drawing_b64))).convert("RGBA")
-            if layer.size != img.size:
-                layer = layer.resize(img.size)
+            # drawingFull is the complete image at its current
+            # logical size: outpaint expands it past the source
+            # size, so never resize back to the source (that
+            # squashed the aspect ratio, keim 2026-12-30).
             if layer.getchannel("A").getextrema()[0] == 255:
                 img = layer.convert("RGB")
             else:
