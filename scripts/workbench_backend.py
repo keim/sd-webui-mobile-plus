@@ -3960,6 +3960,34 @@ def _act_move_stamp_patterns(args):
             "moved": moved, "folder": folder}
 
 
+def _act_rename_stamp_folder(args):
+    """Rename a stamp folder (keim 2026-12-29). Pattern ids
+    (basenames) are unchanged, so layer references survive;
+    only the folder part of their URLs changes."""
+    folder = _stamp_folder_name(args.get("folder"))
+    new_name = _stamp_folder_name(args.get("newName"))
+    if not folder or not new_name:
+        return {"ok": False, "error": "フォルダ名が不正です。",
+                "folder": folder or ""}
+    if folder == new_name:
+        return {"ok": True, "error": None, "folder": new_name}
+    src = _file_path(f"stamps/{folder}")
+    dest = _file_path(f"stamps/{new_name}")
+    if not src or not os.path.isdir(src):
+        return {"ok": False, "error": "フォルダが見つかりません。",
+                "folder": folder}
+    if not dest or os.path.exists(dest):
+        return {"ok": False,
+                "error": "同名のフォルダが既にあります。",
+                "folder": folder}
+    try:
+        os.rename(src, dest)
+    except OSError:
+        return {"ok": False, "error": "改名できませんでした。",
+                "folder": folder}
+    return {"ok": True, "error": None, "folder": new_name}
+
+
 
 # Fonts (keim 2026-12-28): font files kept server-side
 # under files/fonts/, managed from the settings pane's
@@ -4224,6 +4252,7 @@ ACTIONS = {
     "uploadStampPattern": _act_upload_stamp_pattern,
     "deleteStampPatterns": _act_delete_stamp_patterns,
     "moveStampPatterns": _act_move_stamp_patterns,
+    "renameStampFolder": _act_rename_stamp_folder,
     "listFonts": _act_list_fonts,
     "uploadFont": _act_upload_font,
     "importFontUrl": _act_import_font_url,
