@@ -195,6 +195,10 @@ def _init_db():
             conn.execute(
                 "ALTER TABLE workspace_state ADD COLUMN"
                 " prompt_history_cap INTEGER NOT NULL DEFAULT 200")
+        if "color_palette" not in ws_cols:
+            conn.execute(
+                "ALTER TABLE workspace_state ADD COLUMN"
+                " color_palette TEXT")
         conn.commit()
         job_cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)")]
         # Four prompt kinds (keim 2026-12-17): prompt = positive
@@ -1423,6 +1427,47 @@ def _act_save_settings(args):
 
 def _act_save_prompt(args):
     _save_workspace_field("prompt", str(args.get("prompt") or ""))
+    return {"ok": True}
+
+
+# Registered color palette (keim 2026-12-31): one shared
+# set of 8 slots above every color selector, stored as a
+# JSON array in workspace_state. Entries are "#rrggbb"
+# strings or null (empty slot).
+def _normalize_color_palette(raw):
+    colors = []
+    if isinstance(raw, list):
+        for entry in raw[:8]:
+            if (isinstance(entry, str)
+                    and re.fullmatch(r"#[0-9a-fA-F]{6}", entry)):
+                colors.append(entry.lower())
+            else:
+                colors.append(None)
+    while len(colors) < 8:
+        colors.append(None)
+    return colors
+
+
+def _act_get_color_palette(args):
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT color_palette FROM workspace_state WHERE id = 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    colors = None
+    if row and row["color_palette"]:
+        try:
+            colors = json.loads(row["color_palette"])
+        except (TypeError, ValueError):
+            colors = None
+    return {"colors": _normalize_color_palette(colors)}
+
+
+def _act_save_color_palette(args):
+    colors = _normalize_color_palette(args.get("colors"))
+    _save_workspace_field("color_palette", json.dumps(colors))
     return {"ok": True}
 
 
@@ -4215,6 +4260,8 @@ ACTIONS = {
     "setSaveIndex": _act_set_save_index,
     "saveSettings": _act_save_settings,
     "savePrompt": _act_save_prompt,
+    "getColorPalette": _act_get_color_palette,
+    "saveColorPalette": _act_save_color_palette,
     "listJobs": _act_list_jobs,
     "uploadEditorImage": _act_upload_editor_image,
     "listUploadImages": _act_list_upload_images,
