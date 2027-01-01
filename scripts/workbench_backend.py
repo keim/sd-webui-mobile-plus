@@ -199,6 +199,25 @@ def _init_db():
             conn.execute(
                 "ALTER TABLE workspace_state ADD COLUMN"
                 " color_palette TEXT")
+        # Settings guard (2027-01-02 template-reset incident):
+        # an explicit initialized flag (fresh install is never
+        # inferred from an empty settings value alone) plus a
+        # one-generation backup of the previous settings.
+        if "settings_backup" not in ws_cols:
+            conn.execute(
+                "ALTER TABLE workspace_state ADD COLUMN"
+                " settings_backup TEXT")
+        if "settings_backup_at" not in ws_cols:
+            conn.execute(
+                "ALTER TABLE workspace_state ADD COLUMN"
+                " settings_backup_at TEXT")
+        if "settings_initialized" not in ws_cols:
+            conn.execute(
+                "ALTER TABLE workspace_state ADD COLUMN"
+                " settings_initialized INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "UPDATE workspace_state SET settings_initialized = 1"
+                " WHERE settings <> ''")
         conn.commit()
         job_cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)")]
         # Four prompt kinds (keim 2026-12-17): prompt = positive
@@ -1363,19 +1382,27 @@ def _act_get_workspace_state(args):
     conn = _db()
     try:
         row = conn.execute(
-            "SELECT settings, prompt FROM workspace_state WHERE id = 1"
+            "SELECT settings, prompt, settings_initialized,"
+            " settings_backup FROM workspace_state WHERE id = 1"
         ).fetchone()
         downloaded_days, trash_days = _retention_days()
         auto_deleted = dict(_AUTO_DELETED)
         prompt_history_cap = _prompt_history_cap()
         if not row:
-            return {"settings": "", "prompt": "",
+            return {"settings": "", "settingsInitialized": False,
+                    "prompt": "",
                     "saveIndex": _stored_save_index(),
                     "downloadedRetentionDays": downloaded_days,
                     "trashRetentionDays": trash_days,
                     "promptHistoryCap": prompt_history_cap,
                     "autoDeleted": auto_deleted}
-        return {"settings": row["settings"], "prompt": row["prompt"],
+        return {"settings": row["settings"],
+                "settingsInitialized": bool(
+                    row["settings_initialized"]
+                    or (row["settings"] or "").strip()),
+                "settingsBackupAvailable": bool(
+                    (row["settings_backup"] or "").strip()),
+                "prompt": row["prompt"],
                 "saveIndex": _stored_save_index(),
                 "downloadedRetentionDays": downloaded_days,
                 "trashRetentionDays": trash_days,
@@ -1420,8 +1447,65 @@ def _save_workspace_field(field, value):
             conn.close()
 
 
+def _settings_template_count(raw):
+    """Template count of a settings bundle, or None when the
+    value is not a valid v2 bundle with at least one titled
+    template."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("version") != 2:
+        return None
+    templates = data.get("templates")
+    if not isinstance(templates, list):
+        return None
+    count = sum(
+        1 for t in templates
+        if isinstance(t, dict)
+        and isinstance(t.get("title"), str) and t["title"] != "")
+    return count if count > 0 else None
+
+
 def _act_save_settings(args):
-    _save_workspace_field("settings", str(args.get("settings") or ""))
+    # Guard (2027-01-02): empty / malformed bundles are refused
+    # outright, and the previous settings are backed up before
+    # every overwrite. The backup is only replaced by a bundle
+    # with at least as many templates, so a reset bundle (and
+    # its follow-up saves) can never evict the pre-reset backup.
+    raw = args.get("settings")
+    if _settings_template_count(raw) is None:
+        return {"ok": False,
+                "error": "設定が不正なため保存しませんでした。"}
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT INTO workspace_state (id, settings, prompt) "
+                "VALUES (1, '', '') ON CONFLICT(id) DO NOTHING"
+            )
+            row = conn.execute(
+                "SELECT settings, settings_backup"
+                " FROM workspace_state WHERE id = 1").fetchone()
+            current = row["settings"] or ""
+            backup = row["settings_backup"] or ""
+            if current and current != raw:
+                cur_count = _settings_template_count(current) or 0
+                bak_count = _settings_template_count(backup) or 0
+                if cur_count >= bak_count:
+                    conn.execute(
+                        "UPDATE workspace_state"
+                        " SET settings_backup = ?,"
+                        " settings_backup_at = ? WHERE id = 1",
+                        (current, _now_iso()))
+            conn.execute(
+                "UPDATE workspace_state SET settings = ?,"
+                " settings_initialized = 1 WHERE id = 1", (raw,))
+            conn.commit()
+        finally:
+            conn.close()
     return {"ok": True}
 
 
