@@ -2021,6 +2021,10 @@ def _act_create_edited_job(args):
                 return _fail("加工元の生成画像が見つかりません。")
             src_job = dict(row)
             image_key = src_job["image_key"]
+        elif source_kind == "page":
+            # Manga 統合登録 (keim 2027-01-02): the flattened
+            # page rides in as drawingFull; no source image.
+            image_key = None
         elif source_kind == "upload":
             row = conn.execute(
                 "SELECT * FROM upload_images WHERE id = ?",
@@ -2034,14 +2038,22 @@ def _act_create_edited_job(args):
     finally:
         conn.close()
 
-    path = _file_path(image_key)
-    if not path or not os.path.isfile(path):
-        return _fail("加工元の画像ファイルが見つかりません。")
+    if source_kind == "page" and not (
+            args.get("drawingFull")
+            and isinstance(args.get("drawing"), str)
+            and args.get("drawing")):
+        return _fail("統合登録するページ画像が指定されていません。")
+    img = None
+    if image_key is not None:
+        path = _file_path(image_key)
+        if not path or not os.path.isfile(path):
+            return _fail("加工元の画像ファイルが見つかりません。")
     try:
-        with open(path, "rb") as f:
-            src_bytes = f.read()
         from PIL import Image, ImageEnhance
-        img = Image.open(io.BytesIO(src_bytes)).convert("RGB")
+        if image_key is not None:
+            with open(path, "rb") as f:
+                src_bytes = f.read()
+            img = Image.open(io.BytesIO(src_bytes)).convert("RGB")
         drawing_b64 = args.get("drawing")
         drew = False
         if args.get("drawingFull") and isinstance(drawing_b64, str) \
@@ -2121,9 +2133,10 @@ def _act_create_edited_job(args):
                 "?, ?, ?, ?, ?)",
                 (
                     now,
-                    _inh("model"),
-                    _inh("prompt"),
-                    _inh("negative_prompt", "negativePrompt"),
+                    _inh("model") or ("page" if source_kind == "page" else None),
+                    _inh("prompt") or ("" if source_kind == "page" else None),
+                    _inh("negative_prompt", "negativePrompt")
+                    or ("" if source_kind == "page" else None),
                     _inh("generation_prompt", "generationPrompt"),
                     _inh("extra_negative_prompt", "extraNegativePrompt"),
                     width, height,
@@ -2147,8 +2160,12 @@ def _act_create_edited_job(args):
             if src_job is not None:
                 parent_ref = f"job:{src_job['id']}"
                 root_ref = src_job["root_ref"] or parent_ref
-            else:
+            elif src_upload is not None:
                 parent_ref = f"upload:{src_upload['id']}"
+                root_ref = parent_ref
+            else:
+                # Manga page 統合登録: its own root.
+                parent_ref = f"job:{job_id}"
                 root_ref = parent_ref
             conn.execute(
                 "UPDATE jobs SET parent_ref = ?, root_ref = ? "
