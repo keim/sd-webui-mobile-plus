@@ -22,6 +22,7 @@ never break WebUI startup, so the caller wraps it in try/except.
 """
 
 import base64
+import contextvars
 import hashlib
 import io
 import json
@@ -57,6 +58,13 @@ _CONFIG = {
     "model_dirs": None,  # None = forge-relative models/...
     "features": {"ai": True, "modelManagement": True,
                  "civitai": True},
+    # Standalone server control (keim 2027-01-02): the
+    # standalone entry point registers a callback that exits
+    # the child server with a supervisor code (stop / restart
+    # / update). The extension never registers one, so the
+    # control action stays disabled there.
+    "server_control": None,
+    "server_status_path": None,
 }
 
 
@@ -774,6 +782,30 @@ def _sdapi_reachable():
     return ok
 
 
+def _server_status():
+    """Last supervisor result (update / restart outcome),
+    written by standalone.py's supervisor to a status file in
+    the data dir; the client toasts it once after reload."""
+    path = _CONFIG.get("server_status_path")
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            status = json.load(f)
+    except Exception:  # noqa: BLE001 - absent/corrupt = none
+        return None
+    if not isinstance(status, dict) or not status.get("id"):
+        return None
+    return {"id": str(status["id"]),
+            "ok": bool(status.get("ok")),
+            "message": str(status.get("message") or "")}
+
+
+def _server_control_enabled():
+    return (_CONFIG.get("mode") == "standalone"
+            and callable(_CONFIG.get("server_control")))
+
+
 def _capabilities():
     return {
         "mode": _CONFIG.get("mode") or "extension",
@@ -781,7 +813,60 @@ def _capabilities():
         "ai": _feature("ai"),
         "modelManagement": _feature("modelManagement"),
         "civitai": _feature("civitai"),
+        "serverControl": _server_control_enabled(),
+        "serverStatus": _server_status(),
     }
+
+
+# Request metadata for the server-control guard (loopback +
+# custom header + Origin). Set by workbench_api per request;
+# handlers otherwise only see args.
+_REQUEST_META = contextvars.ContextVar(
+    "mobile_plus_request_meta", default=None)
+
+
+def _running_job_count():
+    with _THREADS_LOCK:
+        return sum(1 for t in _THREADS.values() if t.is_alive())
+
+
+def _act_control_server(args):
+    """Stop / restart / update the standalone server (keim
+    2027-01-02). Complete stop, no auto-rollback; running
+    generation jobs warn first and proceed only on explicit
+    confirmation. The actual exit is delegated to the
+    standalone supervisor via the registered callback, fired
+    on a timer so this response reaches the client first."""
+    if not _server_control_enabled():
+        return {"ok": False,
+                "error": "サーバー制御は standalone でのみ有効です。"}
+    meta = _REQUEST_META.get() or {}
+    headers = meta.get("headers") or {}
+    # CSRF guard: a cross-site simple POST cannot set a custom
+    # header (preflight would fail), and loopback-only keeps
+    # LAN exposure from becoming remote code execution.
+    if headers.get("x-mobile-plus-control") != "1":
+        return {"ok": False, "error": "不正なリクエストです。"}
+    if meta.get("client") not in ("127.0.0.1", "::1", "localhost"):
+        return {"ok": False,
+                "error": "サーバー制御は localhost からのみ有効です。"}
+    origin = headers.get("origin") or ""
+    if origin:
+        from urllib.parse import urlparse
+        if urlparse(origin).netloc != (headers.get("host") or ""):
+            return {"ok": False, "error": "不正なリクエストです。"}
+    command = args.get("command") or ""
+    if command not in ("stop", "restart", "update"):
+        return {"ok": False,
+                "error": f"unknown server command: {command}"}
+    running = _running_job_count()
+    if running > 0 and not args.get("confirmed"):
+        return {"ok": False, "needsConfirm": True,
+                "runningJobs": running, "error": None}
+    callback = _CONFIG["server_control"]
+    threading.Timer(0.3, callback, args=(command,)).start()
+    return {"ok": True, "needsConfirm": False,
+            "runningJobs": running, "error": None}
 
 
 _SD_LIST_PATHS = {
@@ -4496,6 +4581,7 @@ ACTIONS = {
     "getWorkspaceState": _act_get_workspace_state,
     "getSdList": _act_get_sd_list,
     "refreshSdLists": _act_refresh_sd_lists,
+    "controlServer": _act_control_server,
     "setSaveIndex": _act_set_save_index,
     "saveSettings": _act_save_settings,
     "savePrompt": _act_save_prompt,
@@ -4588,6 +4674,11 @@ def register_workbench(app, extension_root, config=None):
         if not isinstance(args, dict):
             return JSONResponse({"error": "invalid JSON body"},
                                 status_code=400)
+        _REQUEST_META.set({
+            "client": request.client.host if request.client else None,
+            "headers": {k.lower(): v
+                        for k, v in request.headers.items()},
+        })
         handler = ACTIONS.get(action)
         if handler is None:
             return JSONResponse(
