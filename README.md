@@ -132,6 +132,30 @@ git clone https://github.com/keim/sd-webui-mobile-plus
 - img2img
 - extras（Generate ボタン実行の対象として対応）
 
+## 単独アプリとして使う（Termux 等）
+
+ワークベンチ UI は SD 拡張としてだけでなく、単独の Starlette アプリとしても起動できます。コードは拡張と同一で、入口（`standalone.py`）と設定だけが異なります。Forge を起動しなくてもマンガ編集・画像加工・アーカイブ・スタンプ・フォント・履歴が使え、SD API（リモートの illu 等）に到達できれば生成もできます。到達できない場合や無効な機能（AI 補助・モデル管理・Civitai）はグレーアウト表示になります。
+
+Termux での起動例:
+
+```bash
+pkg install python python-pillow git
+pip install starlette uvicorn
+git clone https://github.com/keim/sd-webui-mobile-plus
+cd sd-webui-mobile-plus
+python standalone.py --sdapi http://<illu-host>:7860
+```
+
+スマホのブラウザで `http://127.0.0.1:7861/mobileplus/` を開きます（localhost は secure context のため PWA インストールも可能です）。更新は `git pull` のみで、フロントエンドはビルド済み同梱のためスマホ側でのビルドは不要です。
+
+主な設定（CLI フラグ／環境変数 `MOBILE_PLUS_*`／`mobile-plus.json`）:
+
+- `--host` / `--port`: 待受（既定 `127.0.0.1:7861`。認証が無いため localhost 以外への公開は非推奨）
+- `--sdapi`: SD API の URL（既定 `http://127.0.0.1:7860`）
+- `--data-dir`: 状態の保存先（既定 `~/.mobile-plus/workbench-data`）
+- `--checkpoint-dir` / `--lora-dir`: モデルフォルダを指定するとモデル管理が有効化
+- `--enable-ai` / `--enable-model-management` / `--enable-civitai`: 機能グループの有効化
+
 ## プロジェクト構成
 
 ```text

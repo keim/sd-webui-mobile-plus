@@ -38,6 +38,34 @@ import zlib
 from datetime import datetime, timezone
 
 SDAPI_BASE = "http://127.0.0.1:7860"
+# Runtime configuration (keim 2027-01-02): the SAME backend
+# code serves two entry points — the Forge extension
+# (scripts/mobile-plus.py, defaults below) and the standalone
+# Starlette app (standalone.py at the extension root, for
+# Termux-local use without Forge). Only this config differs:
+# where the SD API lives (loopback in the extension, a remote
+# illu URL standalone), where state is stored, where model
+# files live, and which feature groups are enabled. The
+# standalone defaults disable the groups that need Forge's
+# local filesystem / GPU stack (AI aux worker, model-file
+# management, Civitai import); generation still works
+# against a reachable remote sdapi.
+_CONFIG = {
+    "mode": "extension",
+    "sdapi_base": SDAPI_BASE,
+    "data_dir": None,  # None = <extension_root>/workbench-data
+    "model_dirs": None,  # None = forge-relative models/...
+    "features": {"ai": True, "modelManagement": True,
+                 "civitai": True},
+}
+
+
+def _sdapi_base():
+    return (_CONFIG.get("sdapi_base") or SDAPI_BASE).rstrip("/")
+
+
+def _feature(name):
+    return bool((_CONFIG.get("features") or {}).get(name, True))
 # Relative to the workbench page (/mobileplus/), so a
 # subpath deployment (e.g. /sdwebui/mobileplus/) keeps
 # working (keim 2026-12-16).
@@ -337,8 +365,12 @@ def _init_db():
 
 
 def _trash_dir():
-    root = _STATE.get("root") or os.path.dirname(_STATE["data_dir"])
-    return os.path.join(root, "trashbox")
+    # Beside the data dir: <extension>/trashbox in extension
+    # mode (data_dir is <extension>/workbench-data), and beside
+    # the standalone data dir in standalone mode — never inside
+    # the git checkout there.
+    return os.path.join(os.path.dirname(_STATE["data_dir"]),
+                        "trashbox")
 
 
 def _file_path(key):
@@ -623,7 +655,7 @@ def _sweep_timeouts():
 
 def _sdapi_post(path, payload, timeout=960):
     req = urllib.request.Request(
-        SDAPI_BASE + path,
+        _sdapi_base() + path,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -633,7 +665,7 @@ def _sdapi_post(path, payload, timeout=960):
 
 
 def _sdapi_get(path, timeout=30):
-    req = urllib.request.Request(SDAPI_BASE + path)
+    req = urllib.request.Request(_sdapi_base() + path)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -684,7 +716,7 @@ def _sync_additional_modules(payload):
 def _fetch_sd_progress():
     try:
         req = urllib.request.Request(
-            SDAPI_BASE + "/sdapi/v1/progress?skip_current_image=true")
+            _sdapi_base() + "/sdapi/v1/progress?skip_current_image=true")
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         state = data.get("state") or {}
@@ -703,6 +735,91 @@ def _fetch_sd_progress():
         print(f"[Mobile+] progress fetch failed: "
               f"{type(e).__name__}: {e}", flush=True)
         return None
+
+
+# --- Capabilities + sdapi list proxy (keim 2027-01-02) ------
+# The client used to read the sdapi lists directly from the
+# WebUI origin (../sdapi/v1/...). That only works inside the
+# extension; the standalone app has no ../sdapi, and its sdapi
+# may be a remote illu. The lists therefore go through the
+# backend now, in both modes (one code path, no drift).
+# Capabilities ride on getWorkspaceState so the client can
+# grey out what this deployment cannot do (generation when
+# the sdapi is unreachable, AI / model management / Civitai
+# when the feature group is disabled) instead of failing on
+# tap. Reachability is probed with a short timeout and
+# cached briefly; a refused loopback connection fails fast,
+# a dead remote tunnel costs at most the timeout once per
+# cache window.
+_SDAPI_REACHABLE = {"at": 0.0, "ok": None}
+_SDAPI_REACHABLE_TTL = 10.0
+
+
+def _sdapi_reachable():
+    now = time.time()
+    if (_SDAPI_REACHABLE["ok"] is not None
+            and now - _SDAPI_REACHABLE["at"] < _SDAPI_REACHABLE_TTL):
+        return _SDAPI_REACHABLE["ok"]
+    ok = False
+    try:
+        req = urllib.request.Request(
+            _sdapi_base()
+            + "/sdapi/v1/progress?skip_current_image=true")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            ok = 200 <= resp.status < 300
+    except Exception:  # noqa: BLE001 - unreachable is a state
+        ok = False
+    _SDAPI_REACHABLE["at"] = now
+    _SDAPI_REACHABLE["ok"] = ok
+    return ok
+
+
+def _capabilities():
+    return {
+        "mode": _CONFIG.get("mode") or "extension",
+        "sdapiReachable": _sdapi_reachable(),
+        "ai": _feature("ai"),
+        "modelManagement": _feature("modelManagement"),
+        "civitai": _feature("civitai"),
+    }
+
+
+_SD_LIST_PATHS = {
+    "models": "/sdapi/v1/sd-models",
+    "loras": "/sdapi/v1/loras",
+    "samplers": "/sdapi/v1/samplers",
+    "schedulers": "/sdapi/v1/schedulers",
+}
+
+
+def _act_get_sd_list(args):
+    kind = args.get("kind") or ""
+    path = _SD_LIST_PATHS.get(kind)
+    if not path:
+        return {"ok": False, "error": f"unknown sd list: {kind}",
+                "entries": []}
+    try:
+        entries = _sdapi_get(path, timeout=15)
+    except Exception as e:  # noqa: BLE001 - surfaced to client
+        return {"ok": False, "error": f"sdapi unreachable: {e}",
+                "entries": []}
+    return {"ok": True, "entries": entries if isinstance(
+        entries, list) else []}
+
+
+def _act_refresh_sd_lists(args):
+    # Rescan checkpoint / LoRA folders on the sdapi side after
+    # a model-tab download or deletion. Best-effort per list.
+    results = {}
+    for name, path in (("checkpoints",
+                        "/sdapi/v1/refresh-checkpoints"),
+                       ("loras", "/sdapi/v1/refresh-loras")):
+        try:
+            _sdapi_post(path, {}, timeout=60)
+            results[name] = True
+        except Exception:  # noqa: BLE001 - best-effort
+            results[name] = False
+    return {"ok": all(results.values()), "results": results}
 
 
 def _blob_ref(b64):
@@ -1395,7 +1512,8 @@ def _act_get_workspace_state(args):
                     "downloadedRetentionDays": downloaded_days,
                     "trashRetentionDays": trash_days,
                     "promptHistoryCap": prompt_history_cap,
-                    "autoDeleted": auto_deleted}
+                    "autoDeleted": auto_deleted,
+                    "capabilities": _capabilities()}
         return {"settings": row["settings"],
                 "settingsInitialized": bool(
                     row["settings_initialized"]
@@ -1407,7 +1525,8 @@ def _act_get_workspace_state(args):
                 "downloadedRetentionDays": downloaded_days,
                 "trashRetentionDays": trash_days,
                 "promptHistoryCap": prompt_history_cap,
-                "autoDeleted": auto_deleted}
+                "autoDeleted": auto_deleted,
+                "capabilities": _capabilities()}
     finally:
         conn.close()
 
@@ -2340,6 +2459,8 @@ def _act_remove_background(args):
     first call for a model downloads it, which can take a
     while; the action runs on a threadpool thread, so the
     WebUI event loop stays free."""
+    if not _feature("ai"):
+        return {"ok": False, "error": "ai_unavailable"}
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
@@ -2425,6 +2546,8 @@ def _act_estimate_depth(args):
     downloads the model, which can take a while; the action
     runs on a threadpool thread, so the WebUI event loop
     stays free."""
+    if not _feature("ai"):
+        return {"ok": False, "error": "ai_unavailable"}
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
@@ -2548,6 +2671,8 @@ def _act_lama_inpaint(args):
     downloads the model (~200 MB), which can take a while;
     the action runs on a threadpool thread, so the WebUI
     event loop stays free."""
+    if not _feature("ai"):
+        return {"ok": False, "error": "ai_unavailable"}
     image_b64 = args.get("imageBase64") or ""
     mask_b64 = args.get("maskBase64") or ""
     if not image_b64 or not mask_b64:
@@ -2602,6 +2727,8 @@ def _act_detect_faces(args):
     """Face boxes for the inpaint panel's 顔認識 (keim
     2026-12-14): the client turns them into the mask
     selection."""
+    if not _feature("ai"):
+        return {"ok": False, "error": "ai_unavailable"}
     data_b64 = args.get("imageBase64") or ""
     if not data_b64:
         return {"ok": False, "error": "image required"}
@@ -2931,8 +3058,13 @@ _MODEL_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin",
 
 
 def _model_dir(kind):
+    if not _feature("modelManagement"):
+        return None
+    configured = (_CONFIG.get("model_dirs") or {}).get(kind)
+    if configured:
+        return configured
     parts = _MODEL_DIRS.get(kind)
-    if not parts:
+    if not parts or not _STATE.get("root"):
         return None
     forge_root = os.path.dirname(os.path.dirname(_STATE["root"]))
     return os.path.join(forge_root, *parts)
@@ -3059,6 +3191,8 @@ def _civitai_chosen_file(version):
 
 
 def _act_civitai_versions(args):
+    if not _feature("civitai"):
+        return {"ok": False, "error": "civitai_unavailable"}
     url = (args.get("url") or "").strip()
     m = re.search(r"civitai\.com/models/(\d+)", url)
     dl = re.search(r"civitai\.com/api/download/models/(\d+)", url)
@@ -3135,6 +3269,8 @@ def _download_thread(kind, name, download_url, total):
 
 
 def _act_start_civitai_import(args):
+    if not _feature("civitai"):
+        return {"ok": False, "error": "civitai_unavailable"}
     version_id = args.get("versionId")
     if not version_id:
         return {"ok": False, "error": "バージョンが指定されていません。"}
@@ -4358,6 +4494,8 @@ ACTIONS = {
     "getTextSnippets": _act_get_text_snippets,
     "saveTextSnippets": _act_save_text_snippets,
     "getWorkspaceState": _act_get_workspace_state,
+    "getSdList": _act_get_sd_list,
+    "refreshSdLists": _act_refresh_sd_lists,
     "setSaveIndex": _act_set_save_index,
     "saveSettings": _act_save_settings,
     "savePrompt": _act_save_prompt,
@@ -4410,24 +4548,38 @@ ACTIONS = {
 }
 
 
-def register_workbench(app, extension_root):
+def register_workbench(app, extension_root, config=None):
     """Register the actions endpoint and the file route on the app.
     Must be called BEFORE the /mobileplus StaticFiles mount so these
-    routes win over the mount."""
-    from fastapi import Request
-    from fastapi.concurrency import run_in_threadpool
-    from fastapi.responses import FileResponse, JSONResponse
+    routes win over the mount.
 
+    Works on both Forge's FastAPI app and a plain Starlette app
+    (the standalone entry point): only Starlette primitives are
+    used, and routes go through app.router.add_route so no
+    FastAPI parameter injection is involved. `config` overrides
+    _CONFIG keys (mode / sdapi_base / data_dir / model_dirs /
+    features); the extension passes nothing and keeps the
+    defaults."""
+    from starlette.concurrency import run_in_threadpool
+    from starlette.responses import FileResponse, JSONResponse
+
+    if config:
+        for key, value in config.items():
+            if key == "features" and isinstance(value, dict):
+                _CONFIG["features"].update(value)
+            else:
+                _CONFIG[key] = value
     _STATE["root"] = extension_root
-    _STATE["data_dir"] = os.path.join(extension_root, "workbench-data")
+    _STATE["data_dir"] = _CONFIG.get("data_dir") or os.path.join(
+        extension_root, "workbench-data")
     _STATE["db_path"] = os.path.join(_STATE["data_dir"], "workbench.db")
     os.makedirs(_STATE["data_dir"], exist_ok=True)
     _init_db()
     _cleanup_downloaded()
     _cleanup_trash()
 
-    @app.post("/mobileplus/api/{action}")
-    async def workbench_api(action: str, request: Request):
+    async def workbench_api(request):
+        action = request.path_params["action"]
         try:
             args = await request.json()
         except Exception:  # noqa: BLE001
@@ -4442,12 +4594,11 @@ def register_workbench(app, extension_root):
                 {"error": f"unknown action: {action}"}, status_code=404)
         try:
             # The handlers are blocking (SQLite, file IO, and —
-            # for pollGenerationJob — a loopback HTTP read of the
-            # WebUI's own progress endpoint). Running one directly
-            # on the event loop deadlocks that read: the loop is
-            # busy waiting for a response only it can serve, so
-            # the fetch always timed out and progress never
-            # reached the client. Dispatch in the threadpool.
+            # for pollGenerationJob — an HTTP read of the SD
+            # API's progress endpoint). Running one directly on
+            # the event loop deadlocks that read in extension
+            # mode: the loop is busy waiting for a response only
+            # it can serve. Dispatch in the threadpool.
             result = await run_in_threadpool(handler, args)
             # The client reads the result JSON directly; failures
             # are a non-2xx status with {"error": str} (below).
@@ -4455,12 +4606,17 @@ def register_workbench(app, extension_root):
         except Exception as e:  # noqa: BLE001 - surfaced to the client
             return JSONResponse({"error": str(e)[:800]}, status_code=500)
 
-    @app.get("/mobileplus/files/{key:path}")
-    async def workbench_files(key: str):
-        path = _file_path(key)
+    async def workbench_files(request):
+        path = _file_path(request.path_params["key"])
         if not path or not os.path.isfile(path):
             return JSONResponse({"error": "not found"}, status_code=404)
         return FileResponse(path)
 
+    app.router.add_route("/mobileplus/api/{action}",
+                         workbench_api, methods=["POST"])
+    app.router.add_route("/mobileplus/files/{key:path}",
+                         workbench_files, methods=["GET"])
+
     print("[Mobile+] Workbench actions backend registered "
-          f"({len(ACTIONS)} actions, data: {_STATE['data_dir']})")
+          f"({len(ACTIONS)} actions, mode: {_CONFIG.get('mode')}, "
+          f"sdapi: {_sdapi_base()}, data: {_STATE['data_dir']})")
